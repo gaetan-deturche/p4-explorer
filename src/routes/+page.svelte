@@ -424,6 +424,9 @@
       if (hasReview) items.push({ label: "Update review", action: () => pending.updateReview(cl.change) });
       else items.push({ label: "Request review", action: () => pending.requestReview(cl.change) });
     }
+    if (!isDefault && (pending.reviews[cl.change]?.id ?? 0) > 0) {
+      items.push({ label: "Open review…", action: () => void pending.openComments(cl.change) });
+    }
     if (!isDefault) {
       items.push({ label: "Open review in browser", action: () => pending.openReview(cl.change) });
       items.push({ label: "Copy review link", action: () => void copyReviewLink(cl.change) });

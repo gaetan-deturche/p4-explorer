@@ -84,6 +84,9 @@ pub struct Comment {
     /// those comments have no line anchor, only this.
     pub asset_file: String,
     pub asset_category: String,
+    /// The Swarm topic it lives on: `reviews/<id>`, or `changes/<n>` for a comment
+    /// left on a changelist's own page. A reply has to go to the same one.
+    pub topic: String,
 }
 
 /// Split a comment body into what a person wrote and what the Unreal review
@@ -170,7 +173,27 @@ fn parse_comment(c: &serde_json::Value) -> Comment {
         bookkeeping,
         asset_file,
         asset_category,
+        topic: as_str(c.get("topic")),
     }
+}
+
+/// One topic's comments, and the newest one this user has seen there (Swarm
+/// keeps that per user and topic; 0 when it has none).
+fn topic_comments(sw: &super::review::Swarm, topic: &str) -> Result<(Vec<Comment>, u64), String> {
+    let body = sw.get(&format!("/api/v9/comments?topic={topic}&max=500"))?;
+    let list = body
+        .get("comments")
+        .and_then(|c| c.as_array())
+        .map(|a| a.iter().map(parse_comment).collect())
+        .unwrap_or_default();
+    Ok((list, as_u64(body.get("lastSeen"))))
+}
+
+/// The version a changelist-page comment was written against: the newest review
+/// version that existed then. Swarm anchors those by line alone, on the shelf of
+/// the time, which is what that version holds.
+fn version_at(version_times: &[u64], time: u64) -> u64 {
+    version_times.iter().filter(|&&t| t <= time).count().max(1) as u64
 }
 
 /// Every comment on a review, oldest first (which is the order a thread reads in).
@@ -178,13 +201,70 @@ fn parse_comment(c: &serde_json::Value) -> Comment {
 pub async fn swarm_comments(conn: P4Conn, review: u64) -> Result<Vec<Comment>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let sw = swarm_conn(&conn)?;
-        let body = sw.get(&format!("/api/v9/comments?topic=reviews/{review}&max=500"))?;
-        let mut out: Vec<Comment> = body
-            .get("comments")
-            .and_then(|c| c.as_array())
-            .map(|a| a.iter().map(parse_comment).collect())
+        let (mut out, _) = topic_comments(&sw, &format!("reviews/{review}"))?;
+        // Comments left on the page of a changelist the review covers belong to
+        // the same discussion, though Swarm files them apart.
+        let detail = sw.get(&format!("/api/v9/reviews/{review}?fields=changes,versions"))?;
+        let rv = detail.get("review").unwrap_or(&detail);
+        let times: Vec<u64> = rv
+            .get("versions")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().map(|v| as_u64(v.get("time"))).collect())
             .unwrap_or_default();
+        for change in rv.get("changes").and_then(|c| c.as_array()).into_iter().flatten() {
+            let (list, _) = topic_comments(&sw, &format!("changes/{}", as_u64(Some(change))))?;
+            out.extend(list.into_iter().map(|mut c| {
+                c.version = version_at(&times, c.time);
+                c
+            }));
+        }
         out.sort_by_key(|c| (c.time, c.id));
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("swarm task failed: {e}"))?
+}
+
+/// A pending changelist to watch: its own page and, when it has one, its review.
+#[derive(Deserialize)]
+pub struct Watched {
+    pub change: String,
+    #[serde(default)]
+    pub review: u64,
+}
+
+/// Every comment on a watched changelist, and what this user has seen of each
+/// topic, for the Pending tab's badges.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchedComments {
+    pub change: String,
+    pub comments: Vec<Comment>,
+    /// Topic → the newest comment id the user has seen there in Swarm.
+    pub last_seen: std::collections::HashMap<String, u64>,
+}
+
+/// One call for every watched changelist; a topic Swarm cannot answer is left
+/// out rather than failing the rest.
+#[tauri::command]
+pub async fn swarm_watched_comments(conn: P4Conn, watched: Vec<Watched>) -> Result<Vec<WatchedComments>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let sw = swarm_conn(&conn)?;
+        let mut out = Vec::new();
+        for w in watched {
+            let mut topics = vec![format!("changes/{}", w.change)];
+            if w.review > 0 {
+                topics.push(format!("reviews/{}", w.review));
+            }
+            let mut entry = WatchedComments { change: w.change, comments: Vec::new(), last_seen: Default::default() };
+            for topic in topics {
+                if let Ok((list, seen)) = topic_comments(&sw, &topic) {
+                    entry.comments.extend(list);
+                    entry.last_seen.insert(topic, seen);
+                }
+            }
+            out.push(entry);
+        }
         Ok(out)
     })
     .await
@@ -200,16 +280,17 @@ pub async fn swarm_add_comment(
     body: String,
     anchor: Option<CommentAnchor>,
     task_state: String,
+    topic: Option<String>,
 ) -> Result<Comment, String> {
     tauri::async_runtime::spawn_blocking(move || {
         if body.trim().is_empty() {
             return Err("A comment needs something in it.".into());
         }
         let sw = swarm_conn(&conn)?;
-        let mut form: Vec<(String, String)> = vec![
-            ("topic".into(), format!("reviews/{review}")),
-            ("body".into(), body),
-        ];
+        // A reply to a changelist-page comment goes back to that page.
+        let topic = topic.filter(|t| t.starts_with("changes/")).unwrap_or_else(|| format!("reviews/{review}"));
+        let on_change = topic.starts_with("changes/");
+        let mut form: Vec<(String, String)> = vec![("topic".into(), topic), ("body".into(), body)];
         // "comment" is the default; only a real task state is worth sending, and
         // Swarm rejects a transition it does not allow (it names the legal ones).
         if !task_state.is_empty() && task_state != "comment" {
@@ -221,7 +302,9 @@ pub async fn swarm_add_comment(
             // reads the path from p4.
             if !a.file.is_empty() {
                 form.push(("context[file]".into(), a.file));
-                form.push(("context[version]".into(), a.version.to_string()));
+                if !on_change {
+                    form.push(("context[version]".into(), a.version.to_string()));
+                }
             }
             if a.right_line > 0 {
                 form.push(("context[rightLine]".into(), a.right_line.to_string()));
@@ -410,6 +493,13 @@ mod comment_tests {
         assert_eq!(c.asset_file, "//d/BP_Windser.uasset");
         assert_eq!(c.asset_category, "ActivationBlocked");
         assert!(!c.bookkeeping);
+    }
+
+    #[test]
+    fn a_changelist_comment_takes_the_version_current_when_written() {
+        assert_eq!(version_at(&[100, 200, 300], 250), 2);
+        assert_eq!(version_at(&[100, 200], 50), 1);
+        assert_eq!(version_at(&[], 50), 1);
     }
 
     #[test]

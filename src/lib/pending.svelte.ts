@@ -7,16 +7,19 @@ import {
   p4,
   appLog,
   idx,
+  openReviewWindow,
   type P4Conn,
   type P4Record,
   type ScanPiece,
   type ReviewInfo,
+  type Comment,
   type UnshelveMapping,
   type UndoResult,
   type UnshelveResult,
   type OpenResult,
 } from "$lib/p4";
 import { openDiff } from "$lib/opendiff";
+import { editor, isUnrealAsset } from "$lib/editor.svelte";
 import { cacheGet, cacheGetSync, cacheSet, storeGet, hydrate, storeSet, storeSetMem } from "$lib/store.svelte";
 
 type Hooks = {
@@ -98,6 +101,85 @@ function currentTwins(): Record<string, string> {
 }
 // Fingerprint of `p4 opened` from the last poll; null = no baseline yet.
 let openedFingerprint: string | null = null;
+
+function reviewInfo(r: P4Record): ReviewInfo {
+  return {
+    id: Number(r.id ?? 0),
+    state: String(r.state ?? ""),
+    stateLabel: String(r.stateLabel ?? ""),
+  };
+}
+
+// Swarm comments of this workspace's pending changelists, from each one's own
+// page and its review, with the newest id the user has seen per topic in Swarm.
+let watched = $state<Record<string, { list: Comment[]; lastSeen: Record<string, number> }>>({});
+// Comments read in Auger (badge clicked), per "port|change": Swarm's own marker
+// only moves when its web page is viewed.
+const SEEN_KEY = "auger:commentsSeen";
+let seen = $state<Record<string, number>>(readSeen());
+// Comments already announced this session, so a toast is shown once.
+const announced = new Set<number>();
+let firstPoll = true;
+
+function readSeen(): Record<string, number> {
+  try {
+    return JSON.parse(localStorage.getItem(SEEN_KEY) ?? "{}") as Record<string, number>;
+  } catch {
+    return {};
+  }
+}
+function seenKey(change: string): string {
+  return `${h?.conn().port ?? ""}|${change}`;
+}
+function markSeen(change: string) {
+  const top = Math.max(0, ...(watched[change]?.list ?? []).map((c) => c.id));
+  seen = { ...seen, [seenKey(change)]: top };
+  try {
+    localStorage.setItem(SEEN_KEY, JSON.stringify(seen));
+  } catch {
+    /* not persisted: the badge comes back next session */
+  }
+}
+function unreadOf(change: string): Comment[] {
+  const w = watched[change];
+  if (!w) return [];
+  const mine = seen[seenKey(change)] ?? 0;
+  const me = h?.conn().user ?? "";
+  return w.list.filter(
+    (c) => c.user !== me && !c.bookkeeping && c.id > Math.max(mine, w.lastSeen[c.topic] ?? 0),
+  );
+}
+
+async function loadComments() {
+  if (!h) return;
+  const conn = h.conn();
+  const items = currentPendingRows()
+    .map((r) => String(r.change))
+    .filter((c) => c !== "default" && (shelved.has(c) || (reviews[c]?.id ?? 0) > 0))
+    .map((change) => ({ change, review: reviews[change]?.id ?? 0 }));
+  if (!items.length) return;
+  const got = await p4.swarmWatchedComments(conn, items).catch(() => null);
+  if (!got || h.conn().client !== conn.client) return;
+  const next: typeof watched = {};
+  for (const w of got) next[w.change] = { list: w.comments, lastSeen: w.lastSeen };
+  watched = next;
+  // What is unread at start-up was announced by the badge, not a toast each launch.
+  const quiet = firstPoll;
+  firstPoll = false;
+  for (const change of Object.keys(next)) {
+    const fresh = unreadOf(change).filter((c) => !announced.has(c.id));
+    fresh.forEach((c) => announced.add(c.id));
+    if (quiet || !fresh.length) continue;
+    if (fresh.length === 1) {
+      const c = fresh[0];
+      const text = c.body.replace(/\s+/g, " ").slice(0, 80);
+      h.setNotice(`💬 ${c.user} commented on @${change}${c.file ? ` (${c.file.split("/").pop()})` : ""}: “${text}”`, 12000);
+    } else {
+      const who = [...new Set(fresh.map((c) => c.user))].join(", ");
+      h.setNotice(`💬 ${fresh.length} new comments on @${change} from ${who}`, 12000);
+    }
+  }
+}
 
 // The pending list is DERIVED from the store — the single source the UI reads
 // (see the `rows`/`loading` getters). `load()` only writes the p4 result to the
@@ -534,6 +616,28 @@ export const pending = {
   get reviews() {
     return reviews;
   },
+  /** A changelist's review discussion: open threads, and comments by others the
+   *  user has not seen yet. */
+  commentsOf(change: string): { threads: number; unread: number } {
+    const list = watched[change]?.list ?? [];
+    const threads = list.filter((c) => !c.parent && !c.closed && !c.bookkeeping).length;
+    return { threads, unread: unreadOf(change).length };
+  },
+  /** Open threads anchored on one file of a changelist's review. */
+  fileThreads(change: string, depotFile: string): number {
+    return (watched[change]?.list ?? []).filter(
+      (c) => !c.parent && !c.closed && !c.bookkeeping && c.file === depotFile,
+    ).length;
+  },
+  /** Open the review window (files and comments) and count its comments as
+   *  read. A changelist with no review has only its Swarm page to show them. */
+  async openComments(change: string) {
+    if (!h) return;
+    markSeen(change);
+    const id = reviews[change]?.id ?? 0;
+    if (id > 0) await openReviewWindow(h.conn(), id).catch((e) => h!.setError(String(e)));
+    else await pending.openReview(change);
+  },
   get offline() {
     return currentOffline();
   },
@@ -921,13 +1025,10 @@ export const pending = {
       if (h.conn().client !== conn.client) return; // switched workspace mid-flight
       const next: Record<string, ReviewInfo | null> = {};
       for (const r of rows) {
-        next[String(r.change)] = {
-          id: Number(r.id ?? 0),
-          state: String(r.state ?? ""),
-          stateLabel: String(r.stateLabel ?? ""),
-        };
+        next[String(r.change)] = reviewInfo(r);
       }
       reviews = next;
+      void loadComments();
     } catch {
       /* unreachable Swarm → leave the badges as they were */
     }
@@ -1303,12 +1404,7 @@ Remove the shelf and submit?`,
       const rows = await p4.swarmReviewsFor(h.conn(), [change]).catch(() => []);
       const row = rows.find((r) => String(r.change) === change);
       id = Number(row?.id ?? 0);
-      if (row && id > 0) {
-        reviews = {
-          ...reviews,
-          [change]: { id, state: String(row.state ?? ""), stateLabel: String(row.stateLabel ?? "") },
-        };
-      }
+      if (row && id > 0) reviews = { ...reviews, [change]: reviewInfo(row) };
     }
     return id > 0 ? `${base}/reviews/${id}` : `${base}/changes/${change}`;
   },
@@ -1839,8 +1935,26 @@ Remove the shelf and submit?`,
   openLocalDiff(file: string) {
     return openDiff(h!.conn(), { kind: "local", file }, h!.setNotice);
   },
-  openShelvedDiff(file: string, rev: number, change: string) {
-    return openDiff(h!.conn(), { kind: "shelved", file, rev, change }, h!.setNotice);
+  async openShelvedDiff(file: string, rev: number, change: string) {
+    const conn = h!.conn();
+    const id = reviews[change]?.id ?? 0;
+    // Under review and shown in-app: the review's latest version against its
+    // base, the same sides, so the window joins the review's comments.
+    if (id > 0 && editor.diffTool === "inapp" && !isUnrealAsset(file)) {
+      const latest = await p4
+        .swarmReviewDetail(conn, id)
+        .then((d) => d.versions[d.versions.length - 1])
+        .catch(() => undefined);
+      if (latest) {
+        const ref = (base: boolean) => ({ change: latest.change, pending: latest.pending, label: `v${latest.n}`, base });
+        return openDiff(
+          conn,
+          { kind: "versions", file, a: ref(true), b: ref(false), review: id, aVersion: 0, bVersion: latest.n },
+          h!.setNotice,
+        );
+      }
+    }
+    return openDiff(conn, { kind: "shelved", file, rev, change }, h!.setNotice);
   },
   /** The workspace file against its shelved copy: what changed since the shelve. */
   openLocalShelfDiff(file: string, change: string) {

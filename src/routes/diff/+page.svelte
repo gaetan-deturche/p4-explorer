@@ -360,7 +360,7 @@
       content: th.root.content,
       parent: th.root.id,
     };
-    return commentWrite(() => p4.swarmAddComment(conn, t2.review, body, a));
+    return commentWrite(() => p4.swarmAddComment(conn, t2.review, body, a, "comment", th.root.topic));
   }
 
   /** Scroll the panes so a thread's line is in view, and flash it in the panel. */

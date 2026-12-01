@@ -272,7 +272,7 @@
       content: t.root.content,
       parent: t.root.id,
     };
-    return commentWrite(() => p4.swarmAddComment(conn, id, body, anchor));
+    return commentWrite(() => p4.swarmAddComment(conn, id, body, anchor, "comment", t.root.topic));
   }
   function editComment(c: Comment, body: string) {
     return commentWrite(() => p4.swarmEditComment(conn, c.id, body, null, null));

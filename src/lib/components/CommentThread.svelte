@@ -116,6 +116,9 @@
           {fmtTime(String(c.time))}
         </span>
         {#if c.edited}<span class="dim small">· edited</span>{/if}
+        {#if c.topic?.startsWith("changes/")}
+          <span class="dim small" title="Left on the changelist's own Swarm page">· on @{c.topic.slice(8)}</span>
+        {/if}
         {#if taskLabel(c.taskState)}
           <span class="task t-{c.taskState}">{taskLabel(c.taskState)}</span>
         {/if}

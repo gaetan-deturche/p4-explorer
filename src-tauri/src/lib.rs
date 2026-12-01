@@ -101,6 +101,7 @@ pub fn run() {
             commands::swarm_reviews,
             commands::swarm_review_detail,
             commands::swarm_comments,
+            commands::swarm_watched_comments,
             commands::swarm_add_comment,
             commands::swarm_edit_comment,
             commands::swarm_task_transitions,

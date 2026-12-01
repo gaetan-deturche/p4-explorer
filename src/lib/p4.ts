@@ -279,6 +279,15 @@ export interface Comment {
   bookkeeping: boolean;
   assetFile: string;
   assetCategory: string;
+  /** `reviews/<id>`, or `changes/<n>` for a comment on a changelist's own page. */
+  topic: string;
+}
+/** A watched changelist's comments (its page and its review's), and the newest
+ *  comment id the user has seen on each topic in Swarm. */
+export interface WatchedComments {
+  change: string;
+  comments: Comment[];
+  lastSeen: Record<string, number>;
 }
 /** Where to attach a new comment. */
 export interface CommentAnchor {
@@ -799,7 +808,12 @@ export const p4 = {
     body: string,
     anchor: CommentAnchor | null,
     taskState = "comment",
-  ) => g<Comment>("swarm_add_comment", { conn, review, body, anchor, taskState }),
+    /** The topic of the thread replied to; a changelist-page thread stays there. */
+    topic: string | null = null,
+  ) => g<Comment>("swarm_add_comment", { conn, review, body, anchor, taskState, topic }),
+  /** Comments of pending changelists, each from its own page and its review. */
+  swarmWatchedComments: (conn: P4Conn, watched: { change: string; review: number }[]) =>
+    g<WatchedComments[]>("swarm_watched_comments", { conn, watched }),
   /** Edit a body, move a task state, archive or unarchive a thread. */
   swarmEditComment: (
     conn: P4Conn,

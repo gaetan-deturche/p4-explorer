@@ -615,6 +615,24 @@
             >
               {rv.stateLabel}
             </span>
+            {@const cm = pending.commentsOf(String(r.change))}
+            {#if cm.threads || cm.unread}
+              <span
+                class="cmts"
+                role="button"
+                tabindex="-1"
+                onkeydown={(e) => e.key === "Enter" && void pending.openComments(String(r.change))}
+                class:unread={cm.unread > 0}
+                title={(cm.unread ? `${cm.unread} new comment${cm.unread > 1 ? "s" : ""}. ` : "") +
+                  `${cm.threads} open thread${cm.threads === 1 ? "" : "s"}. Click to open the review's comments.`}
+                onclick={(e) => {
+                  e.stopPropagation();
+                  void pending.openComments(String(r.change));
+                }}
+              >
+                💬 {cm.unread ? `${cm.unread} new` : cm.threads}
+              </span>
+            {/if}
           {/if}
           <span class="user dim">{r.user}</span>
           <span class="date dim">{fmtTime(r.time)}</span>
@@ -840,6 +858,10 @@
       <span class="act act-{f.action}">{f.action ?? ""}</span>
     {/if}
     <span class="fpath"><span class="pfile">{sp.name}</span><span class="pdir dim">{sp.dir}</span></span>
+    {#if pending.fileThreads(change, String(f.depotFile))}
+      {@const ft = pending.fileThreads(change, String(f.depotFile))}
+      <span class="fcmts" title="{ft} open review thread{ft === 1 ? '' : 's'} on this file. Double-click a shelved file to see them on its lines.">💬 {ft}</span>
+    {/if}
     {#if kind === "local" && needsResolve(f.depotFile)}
       <span class="unres">needs resolve</span>
     {/if}
@@ -1120,6 +1142,34 @@
     border: 1px solid currentColor;
     border-radius: 999px;
     padding: 0 6px;
+    margin-left: 6px;
+  }
+  .cmts {
+    flex: none;
+    font-size: 10px;
+    line-height: 16px;
+    padding: 0 6px;
+    margin-left: 4px;
+    box-sizing: border-box;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    color: var(--text-dim);
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .cmts:hover {
+    border-color: var(--accent);
+  }
+  .cmts.unread {
+    font-weight: 700;
+    color: var(--bg);
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+  .fcmts {
+    flex: none;
+    font-size: 10px;
+    color: var(--text-dim);
     margin-left: 6px;
   }
   .unres {
