@@ -1944,11 +1944,11 @@ Remove the shelf and submit?`,
         const target = { review: id, file, leftVersion: 0, leftOf: 0, rightVersion: 0, relocate: true };
         return await openDiffWindow(await p4.diffPairLocal(conn, file), conn, target);
       } catch (e) {
-        h!.setNotice(String(e), 5000);
+        h!.setError(String(e));
         return;
       }
     }
-    return openDiff(conn, { kind: "local", file }, h!.setNotice);
+    return openDiff(conn, { kind: "local", file }, h!.setNotice, h!.setError);
   },
   async openShelvedDiff(file: string, rev: number, change: string) {
     const conn = h!.conn();
@@ -1969,11 +1969,11 @@ Remove the shelf and submit?`,
         );
       }
     }
-    return openDiff(conn, { kind: "shelved", file, rev, change }, h!.setNotice);
+    return openDiff(conn, { kind: "shelved", file, rev, change }, h!.setNotice, h!.setError);
   },
   /** The workspace file against its shelved copy: what changed since the shelve. */
   openLocalShelfDiff(file: string, change: string) {
-    return openDiff(h!.conn(), { kind: "localShelf", file, change }, h!.setNotice);
+    return openDiff(h!.conn(), { kind: "localShelf", file, change }, h!.setNotice, h!.setError);
   },
   /** Is `file` in the shelf of `change`, from the cached shelf list? `undefined`
    *  when that list was never fetched. */

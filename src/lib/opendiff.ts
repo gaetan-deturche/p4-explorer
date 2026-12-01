@@ -94,12 +94,14 @@ function commentTarget(src: DiffSource): CommentTarget | null {
   };
 }
 
-/** Open a file's diff in whichever tool applies. Never throws: a failure is
- *  reported through `setNotice`, as every call site did on its own. */
+/** Open a file's diff in whichever tool applies. Never throws: a failure goes to
+ *  `setError` when the caller has one (so it reads as an error), else to
+ *  `setNotice`. */
 export async function openDiff(
   conn: P4Conn,
   src: DiffSource,
   setNotice: (m: string, ms?: number) => void,
+  setError?: (m: string) => void,
 ): Promise<void> {
   try {
     if (isUnrealAsset(src.file) && editor.assetDiffTool === "auger") {
@@ -132,6 +134,7 @@ export async function openDiff(
       await openExternal(conn, src);
     }
   } catch (e) {
-    setNotice(String(e), 5000);
+    if (setError) setError(String(e));
+    else setNotice(String(e), 5000);
   }
 }

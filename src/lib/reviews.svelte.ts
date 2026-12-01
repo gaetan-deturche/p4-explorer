@@ -516,6 +516,7 @@ export const reviews = {
       h!.conn(),
       submitted ? { kind: "rev", file, rev } : { kind: "shelved", file, rev, change },
       h!.setNotice,
+      h!.setError,
     );
   },
 

@@ -576,9 +576,16 @@ fn resolve(conn: &P4Conn, v: &VersionRef, want_stats: bool) -> Result<Side, Stri
 
     // The base side: a file the version CREATED has no base, so it is simply
     // absent here — which is what makes it read as "added" against the version.
+    // A shelved move's base is the file it was moved from (new path, origin).
+    let mut moved: Vec<(String, String)> = Vec::new();
     for f in &files {
         if let Some(rev) = base_rev(f, v.pending) {
             specs.insert(f.depot_file.clone(), format!("{}#{rev}", f.depot_file));
+        } else if v.pending && f.action == "move/add" {
+            if let Some((from, rev)) = super::diffwin::shelved_moved_from(conn, &v.change, &f.depot_file) {
+                specs.insert(f.depot_file.clone(), format!("{from}#{rev}"));
+                moved.push((f.depot_file.clone(), from));
+            }
         }
     }
     if !want_stats {
@@ -605,6 +612,12 @@ fn resolve(conn: &P4Conn, v: &VersionRef, want_stats: bool) -> Result<Side, Stri
                     action: as_str(r.get("headAction")),
                 },
             );
+        }
+    }
+    // fstat names the origin of a moved file; its stats are the new path's base.
+    for (new, from) in moved {
+        if let Some(st) = stats.get(&from).cloned() {
+            stats.insert(new, st);
         }
     }
     // A base revision that exists but could not be read is still a side the file

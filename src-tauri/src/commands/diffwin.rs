@@ -112,6 +112,13 @@ mod tag_tests {
         // Characters a file name cannot hold are replaced, `#` and `.` are not.
         assert_eq!(side_tag("a b:c.cpp", "1"), "a_b_c#1.cpp");
     }
+
+    #[test]
+    fn a_moved_file_is_based_on_its_origin() {
+        assert_eq!(moved_from("move/add", "//d/old.ush", "3"), Some(("//d/old.ush".into(), "3".into())));
+        assert_eq!(moved_from("edit", "", ""), None);
+        assert_eq!(moved_from("move/add", "", ""), None);
+    }
 }
 
 /// A revision vs its predecessor (history/changelist details). Rev 1 (added)
@@ -163,6 +170,21 @@ fn shelved_action(conn: &P4Conn, change: &str, depot_file: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The file a `move/add` came from and its revision, when p4 names them.
+pub(crate) fn moved_from(action: &str, moved_file: &str, moved_rev: &str) -> Option<(String, String)> {
+    (action == "move/add" && !moved_file.is_empty() && !moved_rev.is_empty())
+        .then(|| (moved_file.to_string(), moved_rev.to_string()))
+}
+
+/// Where a shelved `move/add` came from: `fstat -Rs -e` reports the shelf's
+/// `movedFile` and `movedRev` (measured on a shelved move in change 218841).
+pub(crate) fn shelved_moved_from(conn: &P4Conn, change: &str, depot_file: &str) -> Option<(String, String)> {
+    let recs = p4::run(conn, &["fstat", "-Rs", "-e", change, "-T", "action,movedFile,movedRev", depot_file]).ok()?;
+    let r = recs.first()?;
+    let f = |k: &str| r.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    moved_from(&f("action"), &f("movedFile"), &f("movedRev"))
+}
+
 /// A shelved file vs its base revision.
 #[tauri::command]
 pub async fn diff_pair_shelved(
@@ -177,18 +199,25 @@ pub async fn diff_pair_shelved(
         // empty side is then written as a 0-byte file, which the in-app diff
         // shows as a single pane and Unreal opens as the asset itself.
         let action = shelved_action(&conn, &change, &depot_file);
-        let based = rev >= 1 && has_base(&action);
-        let base = if based { format!("{depot_file}#{rev}") } else { String::new() };
+        // A shelved move: the base is the file it was moved from.
+        let moved = if action == "move/add" { shelved_moved_from(&conn, &change, &depot_file) } else { None };
+        let based = moved.is_some() || (rev >= 1 && has_base(&action));
+        let (base_file, base_rev) = moved.clone().unwrap_or_else(|| (depot_file.clone(), rev.to_string()));
+        let base = if based { format!("{base_file}#{base_rev}") } else { String::new() };
         let left = print_side(
             &conn,
             &base,
-            &sane(&tag_rev(&name, &if based { rev.to_string() } else { String::new() })),
+            &sane(&tag_rev(&name, if based { &base_rev } else { "" })),
         )?;
         let right = print_side(&conn, &format!("{depot_file}@={change}"), &side_tag(&name, &format!("shelf-{change}")))?;
         Ok(DiffPair {
             left,
             right,
-            left_label: if based { format!("{name}#{rev}") } else { format!("{name} (added)") },
+            left_label: match (&moved, based) {
+                (Some((from, r)), _) => format!("{}#{r} (moved from {from})", base_name(from)),
+                (None, true) => format!("{name}#{rev}"),
+                (None, false) => format!("{name} (added)"),
+            },
             right_label: format!("{name} (shelved @{change})"),
             title: format!("{name}  shelf @{change}"),
             right_editable: false,
@@ -211,15 +240,22 @@ pub async fn diff_pair_shelved(
 #[tauri::command]
 pub async fn diff_pair_local(conn: P4Conn, depot_file: String) -> Result<DiffPair, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let recs = p4::run(&conn, &["fstat", "-T", "clientFile,haveRev", &depot_file])?;
+        let recs = p4::run(&conn, &["fstat", "-T", "clientFile,haveRev,action,movedFile,movedRev", &depot_file])?;
         let first = recs.first().ok_or("file is not in this workspace")?;
         let local = first
             .get("clientFile")
             .and_then(|v| v.as_str())
             .ok_or("file is not in this workspace")?
             .to_string();
-        let have = first.get("haveRev").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let field = |k: &str| first.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
         let name = base_name(&depot_file).to_string();
+        // A moved file has no revision at its new path yet (`haveRev` names the
+        // original's): its base is the file it was moved from.
+        let (base_file, have) = match moved_from(&field("action"), &field("movedFile"), &field("movedRev")) {
+            Some((from, rev)) => (from, rev),
+            None => (depot_file.clone(), field("haveRev")),
+        };
+        let origin_name = base_name(&base_file).to_string();
 
         // Is a resolve pending? Then the file is based on the resolve base.
         let (mut base_rev, mut note) = (have.clone(), String::new());
@@ -246,18 +282,19 @@ pub async fn diff_pair_local(conn: P4Conn, depot_file: String) -> Result<DiffPai
         let spec = if base_rev.is_empty() {
             String::new()
         } else {
-            format!("{depot_file}#{base_rev}")
+            format!("{base_file}#{base_rev}")
         };
         let left = print_side(&conn, &spec, &side_tag(&name, &base_rev))?;
+        let moved = if base_file != depot_file { format!(" (moved from {base_file})") } else { String::new() };
         Ok(DiffPair {
             left,
             right: local,
             left_label: if base_rev.is_empty() {
                 format!("{name} (new)")
             } else if note.is_empty() {
-                format!("{name}#{base_rev}")
+                format!("{origin_name}#{base_rev}{moved}")
             } else {
-                format!("{name}#{base_rev} (pre-merge base)")
+                format!("{origin_name}#{base_rev} (pre-merge base){moved}")
             },
             right_label: format!("{name} (workspace)"),
             title: format!("{name}  local changes"),

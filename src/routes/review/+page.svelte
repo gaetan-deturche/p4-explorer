@@ -322,6 +322,7 @@
         bVersion: pickB,
       },
       setNotice,
+      (m) => (error = m),
     );
   }
 
@@ -749,7 +750,10 @@
     cursor: pointer;
   }
   .note {
-    background: color-mix(in srgb, var(--text) 8%, transparent);
+    /* The main window's notice colours: a plain tint was too faint to notice. */
+    background: var(--have-bg);
+    color: var(--have);
+    border-bottom: 1px solid var(--have);
   }
   .desc {
     flex: none;
