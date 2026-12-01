@@ -335,6 +335,24 @@
     return last ? last.top + (itemH[last.key] ?? 60) + LH : 0;
   });
 
+  /** Threads placed on a line of this diff, top to bottom, for the ▲/▼ jumps. */
+  const onLines = $derived(marginItems.filter((it) => it.th).map((it) => ({ th: it.th!, y: it.y })));
+  const focusAt = $derived(onLines.findIndex((p) => p.th.root.id === focusThread));
+  /** Step to the previous/next thread: from the one last jumped to, else from
+   *  where the view is. */
+  function jumpComment(dir: 1 | -1) {
+    if (!onLines.length) return;
+    showComments = true;
+    let at: number;
+    if (focusAt >= 0) at = Math.min(onLines.length - 1, Math.max(0, focusAt + dir));
+    else {
+      const here = viewTop + viewH / 3;
+      at = dir > 0 ? onLines.findIndex((p) => p.y > here + 1) : onLines.findLastIndex((p) => p.y < here - 1);
+      if (at < 0) at = dir > 0 ? onLines.length - 1 : 0;
+    }
+    goToThread(onLines[at].th);
+  }
+
   /** From a workspace diff: open the review's latest shelved version of this
    *  file, whose lines Swarm can anchor a new comment to. */
   let openingShelf = $state(false);
@@ -1586,6 +1604,15 @@ initSplit(leftText.trim() === "");
     <span class="legend dim">
       <span class="chip add">+ local</span><span class="chip del">− other side</span>
     </span>
+    {#if target && threads.length}
+      <button
+        class:on={showComments}
+        onclick={() => (showComments = !showComments)}
+        title={`${threads.length} comment thread${threads.length === 1 ? "" : "s"} on this file${
+          placed.elsewhere.length ? ` (${placed.elsewhere.length} not on a line here)` : ""
+        } — click to ${showComments ? "hide" : "show"} them`}
+      >💬 {threads.length}</button>
+    {/if}
     {#if changes.length > 1}
       <button onclick={() => goTo(current - 1)} title="Previous change (alt+up)">▲</button>
       <span class="dim">{current + 1}/{changes.length}</span>
@@ -1799,6 +1826,11 @@ initSplit(leftText.trim() === "");
             — review #{target.review}{cLoading ? " · loading…" : ""}
           </span>
           <span class="grow"></span>
+          {#if onLines.length}
+            <button class="cjump" onclick={() => jumpComment(-1)} title="Previous comment">▲</button>
+            <span class="dim small">{focusAt >= 0 ? focusAt + 1 : "–"}/{onLines.length}</span>
+            <button class="cjump" onclick={() => jumpComment(1)} title="Next comment">▼</button>
+          {/if}
           <button class="link" onclick={() => void loadComments()} disabled={cLoading}>refresh</button>
           <button class="link" onclick={() => (showComments = false)}>hide</button>
         </div>
@@ -2103,6 +2135,14 @@ initSplit(leftText.trim() === "");
   .chead .link {
     text-transform: none;
     letter-spacing: normal;
+  }
+  .bar button.on {
+    border-color: var(--accent, #4a7);
+  }
+  .cjump {
+    padding: 0 5px;
+    font-size: 10px;
+    line-height: 16px;
   }
   .ctop {
     flex: none;
