@@ -176,6 +176,41 @@ export function placeComment(
   return null;
 }
 
+/** Where a thread's code is now, when the panes show no review version (a
+ *  workspace file): the stored context lines of the anchored side, ending at the
+ *  anchored line, searched for in that side's file. The match nearest the
+ *  original line wins; null once that code is gone. Whitespace runs compare
+ *  equal, so a re-indent does not lose a thread. With no exact match, a spot
+ *  where all but one of the lines still match is taken and marked `changed`:
+ *  the remark is about code edited since, which is still where it belongs. */
+export function relocateComment(
+  t: Thread,
+  leftLines: string[],
+  rightLines: string[],
+): { side: "left" | "right"; line: number; changed: boolean } | null {
+  const side = t.rightLine ? "right" : t.leftLine ? "left" : null;
+  if (!side) return null;
+  const norm = (s: string) => s.replace(/\s+/g, " ").trim();
+  const other = side === "right" ? "-" : "+";
+  const want = t.root.content.filter((l) => !l.startsWith(other)).map((l) => norm(l.slice(1)));
+  if (!want.length) return null;
+  const lines = (side === "right" ? rightLines : leftLines).map(norm);
+  const orig = side === "right" ? t.rightLine : t.leftLine;
+  const need = want.length >= 3 ? want.length - 1 : want.length;
+  let best = 0;
+  let bestScore = 0;
+  for (let end = want.length; end <= lines.length; end++) {
+    let score = 0;
+    for (let k = 0; k < want.length; k++) if (lines[end - want.length + k] === want[k]) score++;
+    if (score < need || score < bestScore) continue;
+    if (score > bestScore || Math.abs(end - orig) < Math.abs(best - orig)) {
+      best = end;
+      bestScore = score;
+    }
+  }
+  return best ? { side, line: best, changed: bestScore < want.length } : null;
+}
+
 /** Short label for a task state, or "" for a plain comment. */
 export function taskLabel(state: string): string {
   switch (state) {

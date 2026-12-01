@@ -8,6 +8,7 @@ import {
   appLog,
   idx,
   openReviewWindow,
+  openDiffWindow,
   type P4Conn,
   type P4Record,
   type ScanPiece,
@@ -1932,8 +1933,22 @@ Remove the shelf and submit?`,
   },
   // Double-click diff: the opened file against #have, the shelved one against
   // its base revision (see $lib/opendiff for which tool each ends up in).
-  openLocalDiff(file: string) {
-    return openDiff(h!.conn(), { kind: "local", file }, h!.setNotice);
+  async openLocalDiff(file: string) {
+    const conn = h!.conn();
+    // A file the review discusses: its threads placed by their code, since the
+    // workspace may have moved on from the shelved lines Swarm numbered.
+    const change = Object.keys(watched).find((c) => watched[c].list.some((m) => m.file === file));
+    const id = change ? (reviews[change]?.id ?? 0) : 0;
+    if (id > 0 && editor.diffTool === "inapp" && !isUnrealAsset(file)) {
+      try {
+        const target = { review: id, file, leftVersion: 0, leftOf: 0, rightVersion: 0, relocate: true };
+        return await openDiffWindow(await p4.diffPairLocal(conn, file), conn, target);
+      } catch (e) {
+        h!.setNotice(String(e), 5000);
+        return;
+      }
+    }
+    return openDiff(conn, { kind: "local", file }, h!.setNotice);
   },
   async openShelvedDiff(file: string, rev: number, change: string) {
     const conn = h!.conn();

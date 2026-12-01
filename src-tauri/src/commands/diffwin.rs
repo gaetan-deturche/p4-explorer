@@ -692,6 +692,10 @@ pub struct CommentTarget {
     /// For a base pane: the version it is the base of.
     pub left_of: u64,
     pub right_version: u64,
+    /// The panes show no review version (a workspace file against the depot):
+    /// threads are placed by finding their stored context lines.
+    #[serde(default)]
+    pub relocate: bool,
 }
 
 /// A diff window's connection and comment target, fetched by the window itself.

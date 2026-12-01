@@ -567,6 +567,8 @@ export interface CommentTarget {
   leftVersion: number;
   leftOf: number;
   rightVersion: number;
+  /** No review version on screen: place threads by their context lines. */
+  relocate?: boolean;
 }
 
 /** Open the in-app side-by-side diff window on a materialized pair.

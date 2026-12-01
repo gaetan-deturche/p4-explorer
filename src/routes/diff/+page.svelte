@@ -33,6 +33,7 @@
   import {
     anchorFor,
     placeComment,
+    relocateComment,
     threadsOf,
     type AnchorRow,
     type PaneVersion,
@@ -217,8 +218,10 @@
     const left = new Map<number, Thread[]>();
     const right = new Map<number, Thread[]>();
     const elsewhere: Thread[] = [];
+    const changed = new Set<number>(); // placed on code edited since the comment
     for (const th of threads) {
-      const at = placeComment(th, leftPane, rightPane);
+      const at = placeOf(th);
+      if (at?.changed) changed.add(th.root.id);
       if (!at) {
         elsewhere.push(th);
         continue;
@@ -228,7 +231,7 @@
       list.push(th);
       m.set(at.line, list);
     }
-    return { left, right, elsewhere };
+    return { left, right, elsewhere, changed };
   });
 
   /** Every row of the rendered diff, flattened: what each side has on it, which
@@ -253,6 +256,23 @@
     });
     return out;
   });
+  /** Each side's file text by line, for placing threads by their context. */
+  const sideText = $derived.by(() => {
+    const left: string[] = [];
+    const right: string[] = [];
+    for (const r of flatRows) {
+      if (r.leftNo) left[r.leftNo - 1] = r.leftText;
+      if (r.rightNo) right[r.rightNo - 1] = r.rightText;
+    }
+    return { left, right };
+  });
+  /** Where a thread sits on screen: by version and line in a review diff, by its
+   *  context lines in a workspace diff. */
+  function placeOf(th: Thread): { side: "left" | "right"; line: number; changed?: boolean } | null {
+    return target?.relocate
+      ? relocateComment(th, sideText.left, sideText.right)
+      : placeComment(th, leftPane, rightPane);
+  }
   /** Line number -> row index, per side, for placing a marker at a thread's line. */
   const rowOfLine = $derived.by(() => {
     const left = new Map<number, number>();
@@ -275,6 +295,44 @@
     }
     return out.sort((a, b) => a.y - b.y);
   }
+
+  // --- comments in the margin ---------------------------------------------------
+  let marginEl = $state<HTMLElement>();
+  let marginShift = $state(0);
+  let itemH = $state<Record<string, number>>({});
+  /** The margin's line 0 sits level with the panes' line 0, wherever they scroll. */
+  function syncMargin() {
+    const col = paneEls[0] ?? paneEls[1];
+    if (!col || !marginEl) return;
+    marginShift = col.getBoundingClientRect().top - marginEl.getBoundingClientRect().top;
+  }
+  $effect(() => {
+    void viewTop;
+    void viewH;
+    void total;
+    void marginEl;
+    requestAnimationFrame(syncMargin);
+  });
+  /** Threads, and the comment being written, at the height of their line; pushed
+   *  down where they would overlap the one above. */
+  const marginItems = $derived.by(() => {
+    const want: { key: string; y: number; th: Thread | null; side: "left" | "right" }[] = [];
+    for (const side of ["left", "right"] as const) {
+      for (const m of markersFor(side)) for (const th of m.threads) want.push({ key: `t${th.root.id}`, y: m.y, th, side });
+    }
+    if (compose) want.push({ key: "compose", y: compose.row * LH, th: null, side: compose.side });
+    want.sort((a, b) => a.y - b.y);
+    let bottom = 0;
+    return want.map((w) => {
+      const top = Math.max(w.y, bottom);
+      bottom = top + (itemH[w.key] ?? 60) + 6;
+      return { ...w, top };
+    });
+  });
+  const marginBottom = $derived.by(() => {
+    const last = marginItems[marginItems.length - 1];
+    return last ? last.top + (itemH[last.key] ?? 60) + LH : 0;
+  });
 
   async function loadComments() {
     if (!target) return;
@@ -311,6 +369,10 @@
    *  renderer. The row is arithmetic: every row is exactly LH tall. */
   function onGridClick(e: MouseEvent) {
     if (!target || !e.altKey) return;
+    if (target.relocate) {
+      cError = "This is the workspace file: comment from the shelved file's diff, whose lines Swarm knows.";
+      return;
+    }
     const el = e.target as HTMLElement | null;
     const col = el?.closest(".col:not(.gut), .resultcol") as HTMLElement | null;
     if (!col) return;
@@ -366,7 +428,7 @@
   /** Scroll the panes so a thread's line is in view, and flash it in the panel. */
   function goToThread(th: Thread) {
     focusThread = th.root.id;
-    const at = placeComment(th, leftPane, rightPane);
+    const at = placeOf(th);
     if (!at) return;
     const index = at.side === "left" ? rowOfLine.left : rowOfLine.right;
     const row = index.get(at.line);
@@ -1434,6 +1496,20 @@ initSplit(leftText.trim() === "");
 
 {#snippet noToolbar(_region: number)}{/snippet}
 
+{#snippet thread(th: Thread, compact: boolean)}
+  <CommentThread
+    thread={th}
+    {compact}
+    me={conn.user}
+    busy={cBusy}
+    onReply={(b) => replyTo(th, b)}
+    onEdit={(c, b) => commentWrite(() => p4.swarmEditComment(conn, c.id, b, null, null))}
+    onTask={(c, st) => commentWrite(() => p4.swarmEditComment(conn, c.id, null, st, null))}
+    onArchive={(c, cl) => commentWrite(() => p4.swarmEditComment(conn, c.id, null, null, cl))}
+    taskStates={(c) => p4.swarmTaskTransitions(conn, c.id).catch(() => [])}
+  />
+{/snippet}
+
 <!-- Comment markers for one pane. An overlay rather than part of the rows: the
      right pane is the shared MergeResult, and rows are a uniform height, so a
      line's y is arithmetic. -->
@@ -1653,6 +1729,7 @@ initSplit(leftText.trim() === "");
           {@render markers("right")}
         </div>
         </div>
+        {#if marginBottom > total}<div style="height:{marginBottom - total}px" aria-hidden="true"></div>{/if}
       </div>
       {#if canPan}
         <!-- On the grid's own column template, so each bar is exactly as wide as
@@ -1702,84 +1779,91 @@ initSplit(leftText.trim() === "");
           <button class="link" onclick={() => void loadComments()} disabled={cLoading}>refresh</button>
           <button class="link" onclick={() => (showComments = false)}>hide</button>
         </div>
-        <div class="cbody">
+        <div class="ctop">
           {#if cError}
             <div class="err mono small">{cError}</div>
           {/if}
-
-          {#if compose}
-            <div class="composer">
-              <div class="small">
-                New comment on
-                <b>{compose.side === "left" ? leftLabel : rightLabel}</b>
-                line {compose.line}
-              </div>
-              <pre class="snip mono">{#each anchorFor(target.file, compose.side === "left" ? leftPane : rightPane, flatRows, compose.row, compose.side)?.content ?? [] as l}<span
-                    class:add={l.startsWith("+")}
-                    class:del={l.startsWith("-")}>{l}
-</span>{/each}</pre>
-              <textarea
-                bind:value={composeDraft}
-                rows="3"
-                placeholder="Comment on this line…"
-                onkeydown={(e) => {
-                  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-                    e.preventDefault();
-                    addComment();
-                  } else if (e.key === "Escape") {
-                    e.preventDefault();
-                    compose = null;
-                  }
-                }}
-              ></textarea>
-              <div class="crow">
-                <button disabled={cBusy || !composeDraft.trim()} onclick={addComment}>Comment</button>
-                <label class="opt" title="Swarm tracks an open task until someone marks it addressed and verified.">
-                  <input type="checkbox" bind:checked={composeTask} />
-                  as a task
-                </label>
-                <button class="link" onclick={() => (compose = null)}>cancel</button>
-              </div>
-              <div class="dim small">Ctrl+Enter posts — everyone on the review is mailed.</div>
-            </div>
-          {:else}
-            <div class="dim small hint">Alt+click a line in either pane to comment on it.</div>
+          <div class="dim small hint">
+            {target.relocate
+              ? "Placed where their code is in this file now."
+              : "Alt+click a line in either pane to comment on it."}
+          </div>
+          {#if threads.length === 0 && !cLoading}
+            <div class="dim small">Nothing has been said about this file yet.</div>
           {/if}
-
-          {#each threads as th (th.root.id)}
-            {@const at = placeComment(th, leftPane, rightPane)}
+          {#each placed.elsewhere as th (th.root.id)}
             <div class="tw" class:focus={focusThread === th.root.id}>
-              <button
-                class="tgo link"
-                onclick={() => goToThread(th)}
-                title={at ? "Go to this line" : "This comment is on another version of the review"}
-              >
-                {#if at}
-                  {at.side === "left" ? leftLabel : rightLabel} line {at.line}
+              <div class="tgo dim">
+                {#if target.relocate}
+                  line {th.rightLine || th.leftLine} of v{th.version} — that code has changed since
                 {:else if th.file}
                   v{th.version} — not shown here
                 {:else}
                   on the review
                 {/if}
-              </button>
-              <CommentThread
-                thread={th}
-                me={conn.user}
-                busy={cBusy}
-                onReply={(b) => replyTo(th, b)}
-                onEdit={(c, b) =>
-                  commentWrite(() => p4.swarmEditComment(conn, c.id, b, null, null))}
-                onTask={(c, s) =>
-                  commentWrite(() => p4.swarmEditComment(conn, c.id, null, s, null))}
-                onArchive={(c, cl) =>
-                  commentWrite(() => p4.swarmEditComment(conn, c.id, null, null, cl))}
-                taskStates={(c) => p4.swarmTaskTransitions(conn, c.id).catch(() => [])}
-              />
+              </div>
+              {@render thread(th, false)}
             </div>
           {/each}
-          {#if threads.length === 0 && !cLoading}
-            <div class="dim small">Nothing has been said about this file yet.</div>
-          {/if}
+        </div>
+        <!-- Each thread at the height of its line, moving with the diff. -->
+        <div
+          class="cmargin"
+          bind:this={marginEl}
+          onwheel={(e) => scrollEl && (scrollEl.scrollTop += e.deltaY)}
+        >
+          <div class="cmargin-in" style="transform: translateY({marginShift}px)">
+            {#each marginItems as it (it.key)}
+              <div
+                class="mitem tw"
+                class:focus={it.th !== null && focusThread === it.th.root.id}
+                style="top:{it.top}px"
+                bind:clientHeight={itemH[it.key]}
+              >
+                {#if it.th}
+                  {#if it.side === "left" || placed.changed.has(it.th.root.id)}
+                    <div class="tgo dim">
+                      {it.side === "left" ? leftLabel : ""}{placed.changed.has(it.th.root.id)
+                        ? `${it.side === "left" ? " · " : ""}code changed since this comment`
+                        : ""}
+                    </div>
+                  {/if}
+                  {@render thread(it.th, true)}
+                {:else if compose}
+                  <div class="composer">
+                    <div class="small">
+                      New comment on <b>{compose.side === "left" ? leftLabel : rightLabel}</b> line {compose.line}
+                    </div>
+                    <!-- svelte-ignore a11y_autofocus -->
+                    <textarea
+                      bind:value={composeDraft}
+                      rows="3"
+                      autofocus
+                      placeholder="Comment on this line…"
+                      onkeydown={(e) => {
+                        if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                          e.preventDefault();
+                          addComment();
+                        } else if (e.key === "Escape") {
+                          e.preventDefault();
+                          compose = null;
+                        }
+                      }}
+                    ></textarea>
+                    <div class="crow">
+                      <button disabled={cBusy || !composeDraft.trim()} onclick={addComment}>Comment</button>
+                      <label class="opt" title="Swarm tracks an open task until someone marks it addressed and verified.">
+                        <input type="checkbox" bind:checked={composeTask} />
+                        as a task
+                      </label>
+                      <button class="link" onclick={() => (compose = null)}>cancel</button>
+                    </div>
+                    <div class="dim small">Ctrl+Enter posts — everyone on the review is mailed.</div>
+                  </div>
+                {/if}
+              </div>
+            {/each}
+          </div>
         </div>
       </div>
     {/if}
@@ -1989,11 +2073,30 @@ initSplit(leftText.trim() === "");
     text-transform: none;
     letter-spacing: normal;
   }
-  .cbody {
-    flex: 1;
-    min-height: 0;
+  .ctop {
+    flex: none;
+    max-height: 35%;
     overflow: auto;
     padding: 6px;
+    border-bottom: 1px solid var(--border, #333);
+  }
+  .cmargin {
+    flex: 1;
+    min-height: 0;
+    position: relative;
+    overflow: hidden;
+  }
+  .cmargin-in {
+    position: absolute;
+    inset: 0 0 auto 0;
+  }
+  .mitem {
+    position: absolute;
+    left: 6px;
+    right: 6px;
+    background: var(--bg-panel, #232323);
+    border: 1px solid var(--border, #333);
+    padding: 2px 6px;
   }
   .small {
     font-size: 11px;
@@ -2013,22 +2116,6 @@ initSplit(leftText.trim() === "");
     font-family: var(--mono, ui-monospace, Consolas, monospace);
     font-size: 12px;
     resize: vertical;
-  }
-  .snip {
-    margin: 4px 0;
-    padding: 4px 6px;
-    max-height: 6em;
-    overflow: auto;
-    background: rgba(255, 255, 255, 0.04);
-    border-radius: 3px;
-    font-size: 11px;
-    white-space: pre;
-  }
-  .snip .add {
-    color: var(--have);
-  }
-  .snip .del {
-    color: var(--warn);
   }
   .crow {
     display: flex;
