@@ -1297,7 +1297,19 @@ Remove the shelf and submit?`,
     if (!swarmBase) swarmBase = await p4.swarmUrl(h.conn()).catch(() => "");
     if (!swarmBase) return "";
     const base = swarmBase.replace(/\/$/, "");
-    const id = reviews[change]?.id ?? 0;
+    let id = reviews[change]?.id ?? 0;
+    if (id <= 0) {
+      // The last poll may predate the review: ask now, or a copied link names the changelist.
+      const rows = await p4.swarmReviewsFor(h.conn(), [change]).catch(() => []);
+      const row = rows.find((r) => String(r.change) === change);
+      id = Number(row?.id ?? 0);
+      if (row && id > 0) {
+        reviews = {
+          ...reviews,
+          [change]: { id, state: String(row.state ?? ""), stateLabel: String(row.stateLabel ?? "") },
+        };
+      }
+    }
     return id > 0 ? `${base}/reviews/${id}` : `${base}/changes/${change}`;
   },
   async openReview(change: string) {
