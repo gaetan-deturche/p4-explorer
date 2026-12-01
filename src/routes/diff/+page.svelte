@@ -78,6 +78,7 @@
     p4,
     diffJob,
     emptyConn,
+    openDiffWindow,
     setClipboard,
     writeLocalFile,
     type Comment,
@@ -334,6 +335,28 @@
     return last ? last.top + (itemH[last.key] ?? 60) + LH : 0;
   });
 
+  /** From a workspace diff: open the review's latest shelved version of this
+   *  file, whose lines Swarm can anchor a new comment to. */
+  let openingShelf = $state(false);
+  async function openShelvedVersion() {
+    const t = target;
+    if (!t || openingShelf) return;
+    openingShelf = true;
+    cError = "";
+    try {
+      const detail = await p4.swarmReviewDetail(conn, t.review);
+      const v = detail.versions[detail.versions.length - 1];
+      if (!v) throw new Error(`Review #${t.review} has no version to comment on.`);
+      const ref = (base: boolean) => ({ change: v.change, pending: v.pending, label: `v${v.n}`, base });
+      const pair = await p4.diffPairVersions(conn, t.file, ref(true), ref(false));
+      await openDiffWindow(pair, conn, { review: t.review, file: t.file, leftVersion: 0, leftOf: v.n, rightVersion: v.n });
+    } catch (e) {
+      cError = String(e);
+    } finally {
+      openingShelf = false;
+    }
+  }
+
   async function loadComments() {
     if (!target) return;
     cLoading = true;
@@ -370,7 +393,7 @@
   function onGridClick(e: MouseEvent) {
     if (!target || !e.altKey) return;
     if (target.relocate) {
-      cError = "This is the workspace file: comment from the shelved file's diff, whose lines Swarm knows.";
+      cError = "This is the workspace file: use “Open the shelved version to comment” above, whose lines Swarm knows.";
       return;
     }
     const el = e.target as HTMLElement | null;
@@ -1783,11 +1806,19 @@ initSplit(leftText.trim() === "");
           {#if cError}
             <div class="err mono small">{cError}</div>
           {/if}
-          <div class="dim small hint">
-            {target.relocate
-              ? "Placed where their code is in this file now."
-              : "Alt+click a line in either pane to comment on it."}
-          </div>
+          {#if target.relocate}
+            <div class="small hint">
+              <span class="dim">Placed where their code is in this file now.</span>
+              <button
+                class="link"
+                disabled={openingShelf}
+                onclick={() => void openShelvedVersion()}
+                title="Open the review's latest shelved version of this file, where Alt+click adds a comment"
+              >{openingShelf ? "opening…" : "Open the shelved version to comment"}</button>
+            </div>
+          {:else}
+            <div class="dim small hint">Alt+click a line in either pane to comment on it.</div>
+          {/if}
           {#if threads.length === 0 && !cLoading}
             <div class="dim small">Nothing has been said about this file yet.</div>
           {/if}
