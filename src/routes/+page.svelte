@@ -1579,6 +1579,8 @@
           onMoveFile={(files: string[], to: string) => pending.reopen(files, to)}
           onAddFiles={(files: string[], change: string) =>
             void pending.openFiles("add", files, change)}
+          onCheckoutOffline={(files: string[], change: string) =>
+            void pending.checkoutOffline(files, { change: change === "default" ? "" : change })}
         />
       {:else}
         <div class="hsplit">

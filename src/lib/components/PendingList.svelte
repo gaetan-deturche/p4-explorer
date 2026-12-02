@@ -34,6 +34,7 @@
     onOfflineContext,
     onMoveFile,
   onAddFiles,
+  onCheckoutOffline,
   }: {
     rows: P4Record[];
     loading: boolean;
@@ -72,6 +73,8 @@
     onMoveFile: (files: string[], toChange: string) => void; // drag files onto another CL
   // Files dropped from the OS onto a changelist, as local paths.
   onAddFiles: (files: string[], change: string) => void;
+  // Offline files dropped on a changelist: opened there as edit/add/delete.
+  onCheckoutOffline: (files: string[], change: string) => void;
   } = $props();
 
   // Multi-select of local (opened) AND offline files via click / Ctrl+click /
@@ -214,6 +217,7 @@
   let dragOver = $state<string | null>(null); // CL currently hovered as a drop target
   let dragPos = $state<{ x: number; y: number } | null>(null); // the ghost follows the cursor
   let pressed: { x: number; y: number; file: string; change: string } | null = null;
+  const OFFLINE = "@offline"; // drag origin of an Offline row; no changelist has this name
   const DRAG_SLOP = 4; // px before a press counts as a drag, so a click stays a click
   const DRAG_EDGE = 26; // px from the list edge that scrolls while dragging
   let edgeTimer: number | null = null;
@@ -290,7 +294,11 @@
       // what makes a stray drag predictable.
       let files: string[];
       if (selected.has(pressed.file)) {
-        files = [...selected];
+        // Offline and opened files go to a changelist by different commands,
+        // so a drag carries only the rows of the kind it was started on.
+        const offlineKeys = new Set(offline.filter((f) => !f.desync).map((f) => f.depotFile ?? ""));
+        const fromOffline = pressed.change === OFFLINE;
+        files = [...selected].filter((f) => offlineKeys.has(f) === fromOffline);
       } else {
         files = [pressed.file];
         selected = new Set(files);
@@ -327,7 +335,8 @@
     const to = dragOver;
     endDrag();
     if (!d) return;
-    if (to && to !== d.from) moveFiles(d.files, d.from, to);
+    if (to && d.from === OFFLINE) onCheckoutOffline(d.files, to);
+    else if (to && to !== d.from) moveFiles(d.files, d.from, to);
     swallowNextClick();
   }
   function dragKey(e: KeyboardEvent) {
@@ -700,11 +709,15 @@
                 class="frow mono"
                 data-file={f.depotFile}
                 class:selected={!!f.depotFile && selected.has(f.depotFile)}
+                class:candrag={!!f.depotFile && !f.desync}
+                class:dragging={!!f.depotFile && drag?.files.includes(f.depotFile)}
                 style="padding-left:20px"
+                onmousedown={(e) => f.depotFile && !f.desync && rowMouseDown(f.depotFile, OFFLINE, e)}
                 title={f.desync
                   ? "Not a local edit: the file matches the latest revision but the sync record is behind (interrupted sync). Right-click → Repair sync record.\n" +
                     (f.clientFile ?? f.depotFile ?? "")
-                  : "Double-click to open in external diff\n" + (f.clientFile ?? f.depotFile ?? "")}
+                  : "Double-click to open in external diff. Drag onto a changelist to open it there.\n" +
+                    (f.clientFile ?? f.depotFile ?? "")}
                 onclick={(e) => f.depotFile && clickFile(f.depotFile, e)}
                 onkeydown={(e) => {
                   if (f.depotFile && (e.key === "Enter" || e.key === " ")) {
