@@ -455,6 +455,8 @@ export interface UnshelveResult {
   restored: number;
   needsResolve: boolean;
   notes: string[];
+  /** Shelved files p4 did not open, with its reason for each. */
+  skipped: { file: string; line: string }[];
 }
 
 /** One file's fate in an undo. */
@@ -787,7 +789,9 @@ export const p4 = {
     files: string[] = [],
     stream?: string,
     parent?: string,
-  ) => g<UnshelveResult>("p4_unshelve", { conn, change, files, stream, parent }),
+    /** Overwrite writable local copies p4 would refuse (`-f`). */
+    force = false,
+  ) => g<UnshelveResult>("p4_unshelve", { conn, change, files, stream, parent, force }),
   /** Whether this shelf could be unshelved here through a generated branch view.
    *  Read-only: it answers by previewing. */
   unshelveMapping: (conn: P4Conn, change: string) =>

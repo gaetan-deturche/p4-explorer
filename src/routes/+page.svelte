@@ -1762,6 +1762,26 @@
   />
 {/if}
 
+{#if pending.unshelveReport}
+  <SyncErrorDialog
+    title={pending.unshelveReport.title}
+    items={pending.unshelveReport.items}
+    busyFile={pending.unshelveBusy}
+    words={{
+      failed: "could not be unshelved",
+      done: "unshelved",
+      retry: "unshelves the file again (safe — e.g. after closing an app that held it).",
+      force: "overwrites the local copy with the shelved one and opens it (discards the local content).",
+    }}
+    onFixFile={(f, force) => void pending.retryUnshelvedFile(f, force)}
+    onResolveFile={(f) => merges.resolveFile(f)}
+    onIgnoreFile={(f) => pending.ignoreUnshelved(f)}
+    onRetryAll={() => void pending.retryUnshelvedAll(false)}
+    onForceAll={() => void pending.retryUnshelvedAll(true)}
+    onClose={() => pending.dismissUnshelveReport()}
+  />
+{/if}
+
 {#if ctxMenu}
   {@const change = ctxMenu.change}
   <ContextMenu

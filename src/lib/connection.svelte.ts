@@ -960,6 +960,7 @@ export const connection = {
         try {
           const r = await p4.unshelve(conn, change, []);
           resolve ||= r.needsResolve;
+          if (r.skipped.length) failed.push(`@${change}: ${r.skipped.length} file(s) not unshelved — ${r.skipped[0].line}`);
         } catch (e) {
           // An unrelated stream: p4 has no mapping and finds nothing. Copy the
           // shelved files to the same paths here and open them in the changelist.

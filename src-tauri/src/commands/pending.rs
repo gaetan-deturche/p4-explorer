@@ -336,6 +336,46 @@ pub struct UnshelveResult {
     pub needs_resolve: bool,
     /// p4's own remarks (warnings included) — shown when there is something to say.
     pub notes: Vec<String>,
+    /// Shelved files p4 did not open, each with p4's reason when one names it.
+    /// p4 skips a file it refuses (an add onto an untracked local copy: "can't
+    /// clobber writable file") and still restores the rest with exit status 0.
+    pub skipped: Vec<Skipped>,
+}
+
+#[derive(serde::Serialize, Debug, PartialEq)]
+pub struct Skipped {
+    pub file: String,
+    pub line: String,
+}
+
+/// The shelved files that did not come back, and the note that explains each:
+/// the one naming its depot path, else its local path, else its file name.
+fn skipped_files(
+    wanted: &[String],
+    restored: &[String],
+    local: &std::collections::HashMap<String, String>,
+    notes: &[String],
+) -> Vec<Skipped> {
+    let got: std::collections::HashSet<&str> = restored.iter().map(String::as_str).collect();
+    wanted
+        .iter()
+        .filter(|f| !got.contains(f.as_str()))
+        .map(|f| {
+            let lower = |s: &str| s.replace('\\', "/").to_lowercase();
+            let name = f.rsplit('/').next().unwrap_or(f);
+            let keys: Vec<String> = [Some(f.clone()), local.get(f).cloned(), Some(name.to_string())]
+                .into_iter()
+                .flatten()
+                .map(|k| lower(&k))
+                .collect();
+            let line = keys
+                .iter()
+                .find_map(|k| notes.iter().find(|n| lower(n).contains(k.as_str())))
+                .cloned()
+                .unwrap_or_else(|| format!("{f} - not unshelved"));
+            Skipped { file: f.clone(), line }
+        })
+        .collect()
 }
 
 /// How a shelf from ANOTHER stream could reach this workspace.
@@ -438,12 +478,18 @@ pub async fn p4_unshelve(
     files: Vec<String>,
     stream: Option<String>,
     parent: Option<String>,
+    force: Option<bool>,
 ) -> Result<UnshelveResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         // run_notes, not run: a per-file refusal is a WARNING with exit status 0
         // (see commands/undo.rs), so `run` would drop the reason and report a
         // success that never happened.
         let mut args: Vec<&str> = vec!["unshelve", "-s", &change, "-c", &change];
+        // -f: overwrite a writable local copy p4 would otherwise refuse.
+        if force.unwrap_or(false) {
+            args.push("-f");
+        }
+        let mapped = stream.is_some() && parent.is_some();
         if let (Some(s), Some(p)) = (stream.as_deref(), parent.as_deref()) {
             args.extend(["-S", s, "-P", p]);
         }
@@ -467,7 +513,30 @@ pub async fn p4_unshelve(
         let needs_resolve = p4::run(&conn, &resolve_args)
             .map(|r| !r.is_empty())
             .unwrap_or(false);
-        Ok(UnshelveResult { restored: recs.len() as u32, needs_resolve, notes })
+        // What was asked for against what p4 opened. A mapped unshelve lands
+        // files at other paths, so it cannot be compared this way.
+        let skipped = if mapped {
+            Vec::new()
+        } else {
+            let wanted: Vec<String> = if files.is_empty() {
+                p4::run(&conn, &["describe", "-S", "-s", &change])
+                    .unwrap_or_default()
+                    .iter()
+                    .flat_map(|r| p4::explode_indexed(r, "depotFile"))
+                    .filter_map(|r| r.get("depotFile").and_then(|v| v.as_str()).map(String::from))
+                    .collect()
+            } else {
+                files.clone()
+            };
+            let restored: Vec<String> = recs
+                .iter()
+                .filter_map(|r| r.get("depotFile").and_then(|v| v.as_str()).map(String::from))
+                .collect();
+            let missing: Vec<String> = wanted.iter().filter(|f| !restored.contains(f)).cloned().collect();
+            let local = if missing.is_empty() { Default::default() } else { local_paths(&conn, &missing) };
+            skipped_files(&wanted, &restored, &local, &notes)
+        };
+        Ok(UnshelveResult { restored: recs.len() as u32, needs_resolve, notes, skipped })
     })
     .await
     .map_err(|e| format!("unshelve task failed: {e}"))?
@@ -924,5 +993,20 @@ mod unchanged_tests {
     fn an_empty_answer_means_everything_differs() {
         let none: Vec<p4::Record> = Vec::new();
         assert!(unchanged_paths(&none).is_empty());
+    }
+
+    #[test]
+    fn a_refused_add_is_reported_with_its_reason() {
+        let wanted = vec!["//d/Main/a.cpp".to_string(), "//d/Main/New.h".to_string()];
+        let restored = vec!["//d/Main/a.cpp".to_string()];
+        let local = std::collections::HashMap::from([("//d/Main/New.h".to_string(), r"H:\ws\New.h".to_string())]);
+        let notes = vec![r"Can't clobber writable file H:\ws\New.h".to_string()];
+        assert_eq!(
+            skipped_files(&wanted, &restored, &local, &notes),
+            vec![Skipped { file: "//d/Main/New.h".into(), line: notes[0].clone() }]
+        );
+        // No note names it: still listed, with a plain reason.
+        let bare = skipped_files(&wanted, &restored, &Default::default(), &[]);
+        assert_eq!(bare[0].line, "//d/Main/New.h - not unshelved");
     }
 }

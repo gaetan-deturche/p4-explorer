@@ -1,3 +1,12 @@
+<script module lang="ts">
+  const SYNC_WORDS = {
+    failed: "could not be synced",
+    done: "synced",
+    retry: "re-syncs (safe — for files that were open in another app; close it first).",
+    force: "overwrites writable files with the depot version (discards local changes).",
+  };
+</script>
+
 <script lang="ts">
   let {
     title,
@@ -9,6 +18,7 @@
     onRetryAll,
     onForceAll,
     onClose,
+    words = SYNC_WORDS,
   }: {
     title: string;
     // `why` is p4's refusal translated into the state behind it (see
@@ -30,6 +40,9 @@
     onRetryAll: () => void;
     onForceAll: () => void;
     onClose: () => void;
+    /** What the report is about: the sync's wording unless another command
+     *  (unshelve) reuses the dialog for the files it could not write. */
+    words?: { failed: string; done: string; retry: string; force: string };
   } = $props();
 
   type Cat = "locked" | "clobber" | "resolve" | "protected" | "other";
@@ -80,7 +93,7 @@
     {:else}
       <div class="dtitle">
         ⚠ {title}:
-        {#if failures}{failures} file{plural(failures)} could not be synced{/if}{#if failures && unsettled}
+        {#if failures}{failures} file{plural(failures)} {words.failed}{/if}{#if failures && unsettled}
           ·
         {/if}{#if unsettled}{unsettled} file{plural(unsettled)} need{unsettled === 1 ? "s" : ""} resolving{/if}{#if fixed}
           · <span class="fixedcount">{fixed} sorted</span>
@@ -88,8 +101,8 @@
       </div>
       <div class="hint">
         {#if failures}
-          <b>Retry</b> re-syncs (safe — for files that were open in another app; close it first).
-          <b>Force</b> overwrites writable files with the depot version (discards local changes).
+          <b>Retry</b> {words.retry}
+          <b>Force</b> {words.force}
         {/if}
         {#if unsettled}
           <!-- Not a failure: these synced. p4 will refuse the submit until each is
@@ -118,7 +131,7 @@
             {/if}
             <span class="act">
               {#if it.done}
-                <span class="fixed">✓ {it.resolve ? "resolved" : "synced"}</span>
+                <span class="fixed">✓ {it.resolve ? "resolved" : words.done}</span>
               {:else if !it.file}
                 <span class="dim">—</span>
               {:else if cat === "resolve"}

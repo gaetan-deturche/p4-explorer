@@ -1072,7 +1072,7 @@ pub async fn review_copy_files(
             // read-only flag, and a later write would otherwise be clobbered.
             // An `add` from a SUBMITTED change is already in the depot, so it is
             // opened for edit like any other file — only a shelved add is new here.
-            let mut adding = action == "add" && shelved;
+            let mut adding = matches!(action.as_str(), "add" | "move/add" | "branch" | "import") && shelved;
             // Placed from another stream: whether it is new HERE is this
             // stream's answer, not the shelf's.
             if !placed.is_empty() {

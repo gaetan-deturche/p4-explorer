@@ -103,6 +103,73 @@ function currentTwins(): Record<string, string> {
 // Fingerprint of `p4 opened` from the last poll; null = no baseline yet.
 let openedFingerprint: string | null = null;
 
+// Shelved files an unshelve could not open, shown in the sync's error report:
+// p4 skips a file it refuses (an add onto an untracked local copy) and still
+// restores the rest, so without this the file is simply missing from the CL.
+type UnshelveItem = { line: string; file: string | null; why?: string; kind?: string; done?: boolean };
+let unshelveReport = $state<{ change: string; title: string; items: UnshelveItem[] } | null>(null);
+let unshelveBusy = $state<string | null>(null); // file being retried ("*" = all)
+
+function openUnshelveReport(change: string, skipped: { file: string; line: string }[]) {
+  if (!skipped.length) return;
+  unshelveReport = { change, title: `Unshelve @${change}`, items: skipped.map((s) => ({ ...s })) };
+  void explainUnshelved();
+}
+/** The local state behind each refusal (untracked / writable / modified). */
+async function explainUnshelved() {
+  const r = unshelveReport;
+  if (!h || !r) return;
+  const files = r.items.map((i) => i.file).filter((f): f is string => !!f);
+  const infos = await p4.syncBlockers(h.conn(), files).catch(() => null);
+  if (!infos || unshelveReport !== r) return;
+  const by = new Map(infos.map((i) => [i.file, i]));
+  unshelveReport = {
+    ...r,
+    items: r.items.map((it) => {
+      const info = it.file ? by.get(it.file) : undefined;
+      return info ? { ...it, why: info.reason, kind: info.kind } : it;
+    }),
+  };
+}
+/** Unshelve some of the report's files again; `force` overwrites local copies. */
+async function retryUnshelved(files: string[], force: boolean) {
+  const r = unshelveReport;
+  if (!h || !r || unshelveBusy || !files.length) return;
+  const n = files.length;
+  if (
+    force &&
+    !(await h.askConfirm(
+      `${n === 1 ? files[0] : `${n} files`}\n\nOverwrite the local ${n === 1 ? "copy" : "copies"} with the shelved version and open ${n === 1 ? "it" : "them"} in @${r.change}? The local content is DISCARDED.`,
+      "Force unshelve",
+      "Overwrite",
+    ))
+  )
+    return;
+  unshelveBusy = n === 1 ? files[0] : "*";
+  try {
+    const res = await p4.unshelve(h.conn(), r.change, files, undefined, undefined, force);
+    const still = new Map(res.skipped.map((s) => [s.file, s.line]));
+    if (unshelveReport === r) {
+      unshelveReport = {
+        ...r,
+        items: r.items.map((i) =>
+          !i.file || !files.includes(i.file)
+            ? i
+            : still.has(i.file)
+              ? { ...i, line: still.get(i.file)!, done: false }
+              : { ...i, done: true },
+        ),
+      };
+    }
+    if (still.size) h.setNotice(`${still.size} file${still.size === 1 ? "" : "s"} still not unshelved — see the report.`, 6000);
+  } catch (e) {
+    h.setError(String(e));
+  } finally {
+    unshelveBusy = null;
+    pending.load();
+  }
+}
+
 function reviewInfo(r: P4Record): ReviewInfo {
   return {
     id: Number(r.id ?? 0),
@@ -616,6 +683,27 @@ export const pending = {
   },
   get reviews() {
     return reviews;
+  },
+  get unshelveReport() {
+    return unshelveReport;
+  },
+  get unshelveBusy() {
+    return unshelveBusy;
+  },
+  retryUnshelvedFile(file: string, force: boolean) {
+    return retryUnshelved([file], force);
+  },
+  retryUnshelvedAll(force: boolean) {
+    const files = (unshelveReport?.items ?? []).filter((i) => !i.done && i.file).map((i) => i.file!);
+    return retryUnshelved(files, force);
+  },
+  ignoreUnshelved(file: string) {
+    if (!unshelveReport) return;
+    const rest = unshelveReport.items.filter((i) => i.file !== file);
+    unshelveReport = rest.length ? { ...unshelveReport, items: rest } : null;
+  },
+  dismissUnshelveReport() {
+    unshelveReport = null;
   },
   /** A changelist's review discussion: open threads, and comments by others the
    *  user has not seen yet. */
@@ -1287,9 +1375,14 @@ Remove the shelf and submit?`,
         () =>
           lastUnshelve
             ? `Restored ${lastUnshelve.restored} file${lastUnshelve.restored === 1 ? "" : "s"} from the shelf of @${change}` +
-              (lastUnshelve.needsResolve ? " — some need a resolve before they can be submitted." : ".")
+              (lastUnshelve.skipped.length
+                ? `; ${lastUnshelve.skipped.length} could not be unshelved — see the report.`
+                : lastUnshelve.needsResolve
+                  ? " — some need a resolve before they can be submitted."
+                  : ".")
             : `Unshelved @${change}.`,
       );
+      if (lastUnshelve) openUnshelveReport(change, (lastUnshelve as UnshelveResult).skipped);
       if (mapping) await pending.offerMapped(change, only, mapping);
       else if (refused) await pending.offerCarry(change, only);
       return;
