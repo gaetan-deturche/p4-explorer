@@ -58,11 +58,24 @@ export function splitType(type: string): { base: string; mods: string[] } {
   return { base, mods };
 }
 
+// One string per type: every file row asks, and a fresh copy per row per render
+// was the bulk of an 8 GB heap measured during a multi-second stall.
+const described = new Map<string, string>();
+
 /** The tooltip for a file type: what it is, then one line per modifier.
  *  Unknown types are echoed rather than guessed at. */
 export function describeFileType(type: string): string {
   const t = (type ?? "").trim();
   if (!t) return "";
+  let text = described.get(t);
+  if (text === undefined) {
+    text = buildDescription(t);
+    described.set(t, text);
+  }
+  return text;
+}
+
+function buildDescription(t: string): string {
   const { base, mods } = splitType(t);
   const lines: string[] = [t, BASES[base] ?? `Base type "${base}".`];
   for (const m of mods) {

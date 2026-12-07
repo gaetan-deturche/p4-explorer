@@ -8,6 +8,16 @@ pub mod uasset; // pub: the uassetdump example compares it against the Python re
 
 use tauri::Manager;
 
+/// `Document-Policy: js-profiling` on the app's own responses: without it the
+/// page cannot sample its own call stacks when it stalls (see stallwatch.ts).
+pub(crate) fn allow_js_profiling(
+    _req: tauri::http::Request<Vec<u8>>,
+    res: &mut tauri::http::Response<std::borrow::Cow<'static, [u8]>>,
+) {
+    res.headers_mut()
+        .insert("Document-Policy", tauri::http::HeaderValue::from_static("js-profiling"));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -71,6 +81,13 @@ pub fn run() {
                     (mk(), mk())
                 });
             app.manage(index::AppState::new(db, cache_db));
+            // Built here rather than by the config ("create": false) so its pages
+            // carry the header the in-app stall profiler needs.
+            if let Some(cfg) = app.config().app.windows.first().cloned() {
+                tauri::WebviewWindowBuilder::from_config(app.handle(), &cfg)?
+                    .on_web_resource_request(allow_js_profiling)
+                    .build()?;
+            }
             // Put the main window back where it was (config has visible=false so
             // this never shows as a jump), then reveal it.
             if let Some(win) = app.get_webview_window("main") {

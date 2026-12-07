@@ -12,6 +12,7 @@
   "app": {
     "windows": [
       {
+        "create": false,
         "title": "Auger",
         "width": 1280,
         "height": 780,

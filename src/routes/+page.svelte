@@ -36,6 +36,7 @@
   import { browse } from "$lib/browse.svelte";
   import { connection } from "$lib/connection.svelte";
   import { cmdlog } from "$lib/cmdlog.svelte";
+  import { stallwatch } from "$lib/stallwatch";
   import { notifications } from "$lib/notifications.svelte";
   import { editor } from "$lib/editor.svelte";
   import { loadLastServer, saveView, loadViews, saveViews, type Views,
@@ -282,6 +283,16 @@
     else if (key === "stashes") void stashes.load();
     else if (key === "streams") browse.loadStreams();
   }
+  // Every tab switch into the session log with its cost. A pre-effect, so the
+  // clock starts before the new tab is built rather than after.
+  let loggedTab: string = untrack(() => centerTab);
+  $effect.pre(() => {
+    const to = centerTab;
+    if (to === loggedTab) return;
+    stallwatch.tabSwitch(loggedTab, to);
+    loggedTab = to;
+  });
+
   // Keep centerTab on a visible tab; if the active one was closed, pick another.
   $effect(() => {
     if (!views[centerTab]) {
@@ -1156,6 +1167,16 @@
 
   onMount(() => {
     cmdlog.start(); // record p4 commands for the Commands view
+    // Freezes and tab switches into the session log, with what was on screen.
+    stallwatch.start(() => ({
+      tab: centerTab,
+      history: history.rows.length,
+      details: history.descRows.length,
+      pending: pending.rows.length,
+      offline: pending.offline.length,
+      reviews: reviews.rows.length,
+      commands: cmdlog.entries.length,
+    }));
     void shortcuts.init(); // the user's rebindings, from SQLite
     editor.init(); // detect editors + resolve the preferred one (background)
     history.init({

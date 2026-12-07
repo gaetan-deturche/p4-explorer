@@ -173,6 +173,7 @@ pub async fn open_workspace_window(
         .inner_size(1280.0, 780.0)
         .min_inner_size(900.0, 500.0)
         .visible(false) // shown by wingeom::apply, already at its remembered spot
+        .on_web_resource_request(crate::allow_js_profiling)
         .build()
         .map_err(|e| format!("failed to open the workspace window: {e}"))?;
     if !client.is_empty() {
