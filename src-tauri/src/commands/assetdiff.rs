@@ -189,7 +189,8 @@ pub async fn open_asset_diff_window(
     let title = format!("Asset diff — {}", pair.title);
     if let Some(win) = app.get_webview_window(&label) {
         let _ = win.set_title(&title);
-        return super::diffwin::navigate_to(&win, &url);
+        super::diffwin::hand_over(&app, &label, url);
+        return Ok(());
     }
     super::diffwin::build_window(&app, &label, &title, &url, "assetdiff")?;
     Ok(())

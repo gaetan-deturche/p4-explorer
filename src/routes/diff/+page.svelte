@@ -1417,8 +1417,29 @@ initSplit(leftText.trim() === "");
     colourWindow();
   });
 
+  /** A waiting window switches itself to the diff once it is handed over: on
+   *  the event if this page is already listening, or straight from the handed
+   *  route if it arrived while the page was still loading. */
+  async function awaitHandOver() {
+    const label = getCurrentWindow().label;
+    let gone = false;
+    const take = async () => {
+      if (gone) return;
+      const url = await invoke<string | null>("take_diff_redirect", { label }).catch(() => null);
+      if (url && !gone) {
+        gone = true;
+        window.location.replace(url);
+      }
+    };
+    await listen("diff-redirect", () => void take());
+    await take();
+  }
+
   onMount(async () => {
-    if (waiting) return; // nothing to read yet: the diff is loaded into this window
+    if (waiting) {
+      if (!waitError) void awaitHandOver();
+      return; // nothing to read yet: the diff is loaded into this window
+    }
     // Before the first diff, so the very first blocks already honour the option.
     await loadOptions();
     // A diff of two review versions carries a job: the connection and the review

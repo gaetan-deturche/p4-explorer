@@ -4,7 +4,7 @@
 //! side-by-side. The window reads the files back via `read_text_file`.
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::p4::{self, P4Conn};
 
@@ -802,7 +802,8 @@ pub async fn open_diff_window(
     let title = format!("Diff — {}", pair.title);
     if let Some(win) = app.get_webview_window(&label) {
         let _ = win.set_title(&title);
-        return navigate_to(&win, &url);
+        hand_over(&app, &label, url);
+        return Ok(());
     }
     build_diff_window(&app, &label, &title, &url)?;
     Ok(())
@@ -838,14 +839,27 @@ pub(crate) fn build_window(
     Ok(win)
 }
 
-/// Load an app route into an existing window (relative to the page it shows).
-pub(crate) fn navigate_to(win: &tauri::WebviewWindow, url: &str) -> Result<(), String> {
-    let target = win
-        .url()
-        .map_err(|e| e.to_string())?
-        .join(url)
-        .map_err(|e| format!("bad diff url: {e}"))?;
-    win.navigate(target).map_err(|e| format!("failed to load the diff: {e}"))
+fn diff_redirects() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static R: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    R.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Give a waiting window the route to switch to. The page switches itself:
+/// navigating it from here raced its own first load (a diff ready just past
+/// the half second left the window on its spinner). Kept until the page takes
+/// it, for a page that loads after this; announced for one already listening.
+pub(crate) fn hand_over(app: &AppHandle, label: &str, url: String) {
+    if let Ok(mut m) = diff_redirects().lock() {
+        m.insert(label.to_string(), url.clone());
+    }
+    let _ = app.emit_to(label, "diff-redirect", url);
+}
+
+/// The route handed to this waiting window, taken once.
+#[tauri::command]
+pub fn take_diff_redirect(label: String) -> Option<String> {
+    diff_redirects().lock().ok()?.remove(&label)
 }
 
 /// A diff window that waits, spinner and file name, while the two sides are
@@ -866,8 +880,10 @@ pub async fn open_diff_placeholder(app: AppHandle, title: String, asset: Option<
 /// Preparing the diff failed: the waiting window says why instead of spinning.
 #[tauri::command]
 pub async fn fail_diff_placeholder(app: AppHandle, label: String, title: String, error: String) -> Result<(), String> {
-    let Some(win) = app.get_webview_window(&label) else { return Ok(()) };
-    navigate_to(&win, &format!("diff?pending=1&title={}&error={}", enc(&title), enc(&error)))
+    if app.get_webview_window(&label).is_some() {
+        hand_over(&app, &label, format!("diff?pending=1&title={}&error={}", enc(&title), enc(&error)));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

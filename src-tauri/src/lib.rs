@@ -120,6 +120,7 @@ pub fn run() {
             commands::swarm_comments,
             commands::open_diff_placeholder,
             commands::fail_diff_placeholder,
+            commands::take_diff_redirect,
             commands::swarm_watched_comments,
             commands::swarm_add_comment,
             commands::swarm_edit_comment,
