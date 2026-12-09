@@ -9,6 +9,7 @@
   //! a merge result — which is what makes "fix it while you are looking at it"
   //! possible on the workspace file.
   import { onDestroy, onMount, tick } from "svelte";
+  import { openInApp } from "$lib/opendiff";
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -79,7 +80,6 @@
     appLog,
     diffJob,
     emptyConn,
-    openDiffWindow,
     setClipboard,
     writeLocalFile,
     type Comment,
@@ -371,8 +371,11 @@
       const v = detail.versions[detail.versions.length - 1];
       if (!v) throw new Error(`Review #${t.review} has no version to comment on.`);
       const ref = (base: boolean) => ({ change: v.change, pending: v.pending, label: `v${v.n}`, base });
-      const pair = await p4.diffPairVersions(conn, t.file, ref(true), ref(false));
-      await openDiffWindow(pair, conn, { review: t.review, file: t.file, leftVersion: 0, leftOf: v.n, rightVersion: v.n });
+      await openInApp(
+        conn,
+        { kind: "versions", file: t.file, a: ref(true), b: ref(false), review: t.review, aVersion: 0, bVersion: v.n },
+        { review: t.review, file: t.file, leftVersion: 0, leftOf: v.n, rightVersion: v.n },
+      );
     } catch (e) {
       cError = String(e);
     } finally {

@@ -62,16 +62,21 @@ function diffPair(conn: P4Conn, src: DiffSource): Promise<DiffPair> {
   }
 }
 
-/** Prepare the two sides and show them in the in-app diff window. When the
- *  sides take more than half a second (a slow `p4 print`, a busy disk), a
- *  waiting window with a spinner opens at once and the diff loads into it. A
- *  slow open is written to the session log by stage. */
-async function openInApp(conn: P4Conn, src: DiffSource, comments: CommentTarget | null): Promise<void> {
+/** Prepare the two sides and show them in one of Auger's diff windows (the text
+ *  diff, or the asset diff when `asset`). When the sides take more than half a
+ *  second (a slow `p4 print`, a busy disk), a waiting window with a spinner opens
+ *  at once and the diff loads into it. A slow open is logged by stage. */
+export async function openInApp(
+  conn: P4Conn,
+  src: DiffSource,
+  comments: CommentTarget | null,
+  asset = false,
+): Promise<void> {
   const name = src.file.split("/").pop() || src.file;
   const t0 = performance.now();
   let waiting: Promise<string | null> | null = null;
   const timer = window.setTimeout(() => {
-    waiting = openDiffPlaceholder(name).catch(() => null);
+    waiting = openDiffPlaceholder(name, asset).catch(() => null);
   }, 500);
   let pair: DiffPair;
   try {
@@ -86,7 +91,8 @@ async function openInApp(conn: P4Conn, src: DiffSource, comments: CommentTarget 
   window.clearTimeout(timer);
   const t1 = performance.now();
   const into = waiting ? await (waiting as Promise<string | null>) : null;
-  await openDiffWindow(pair, conn, comments, into);
+  if (asset) await openAssetDiffWindow(pair, conn, unrealAssetName(src.file), into);
+  else await openDiffWindow(pair, conn, comments, into);
   const t2 = performance.now();
   if (t2 - t0 > 1000) {
     appLog(
@@ -141,7 +147,7 @@ export async function openDiff(
 ): Promise<void> {
   try {
     if (isUnrealAsset(src.file) && editor.assetDiffTool === "auger") {
-      await openAssetDiffWindow(await diffPair(conn, src), conn, unrealAssetName(src.file));
+      await openInApp(conn, src, null, true);
     } else if (isUnrealAsset(src.file)) {
       setNotice("Opening Unreal diff…", 15000); // instant feedback; replaced on completion
       const pair = await diffPair(conn, src);

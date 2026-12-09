@@ -8,7 +8,6 @@ import {
   appLog,
   idx,
   openReviewWindow,
-  openDiffWindow,
   type P4Conn,
   type P4Record,
   type ScanPiece,
@@ -19,7 +18,7 @@ import {
   type UnshelveResult,
   type OpenResult,
 } from "$lib/p4";
-import { openDiff } from "$lib/opendiff";
+import { openDiff, openInApp } from "$lib/opendiff";
 import { editor, isUnrealAsset } from "$lib/editor.svelte";
 import { cacheGet, cacheGetSync, cacheSet, storeGet, hydrate, storeSet, storeSetMem } from "$lib/store.svelte";
 
@@ -2035,7 +2034,7 @@ Remove the shelf and submit?`,
     if (id > 0 && editor.diffTool === "inapp" && !isUnrealAsset(file)) {
       try {
         const target = { review: id, file, leftVersion: 0, leftOf: 0, rightVersion: 0, relocate: true };
-        return await openDiffWindow(await p4.diffPairLocal(conn, file), conn, target);
+        return await openInApp(conn, { kind: "local", file }, target);
       } catch (e) {
         h!.setError(String(e));
         return;

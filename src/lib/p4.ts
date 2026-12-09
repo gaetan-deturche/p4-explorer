@@ -588,8 +588,8 @@ export function openDiffWindow(
 }
 
 /** A diff window that shows a spinner while the sides are prepared; returns its label. */
-export function openDiffPlaceholder(title: string): Promise<string> {
-  return invoke<string>("open_diff_placeholder", { title });
+export function openDiffPlaceholder(title: string, asset = false): Promise<string> {
+  return invoke<string>("open_diff_placeholder", { title, asset });
 }
 
 /** The waiting window shows why the diff could not be prepared. */
@@ -656,8 +656,14 @@ export interface AnimPair {
 
 /** Open the in-app asset diff window; `name` is the asset's object name, kept
  *  for its "Open in Unreal" button. */
-export function openAssetDiffWindow(pair: DiffPair, conn: P4Conn, name: string): Promise<void> {
-  return invoke<void>("open_asset_diff_window", { pair, conn, name });
+export function openAssetDiffWindow(
+  pair: DiffPair,
+  conn: P4Conn,
+  name: string,
+  /** A waiting window from `openDiffPlaceholder` to load it into. */
+  into: string | null = null,
+): Promise<void> {
+  return invoke<void>("open_asset_diff_window", { pair, conn, name, into });
 }
 
 /** The connection and asset name an asset diff window was opened with. */

@@ -814,21 +814,32 @@ fn next_diff_label() -> String {
 }
 
 fn build_diff_window(app: &AppHandle, label: &str, title: &str, url: &str) -> Result<tauri::WebviewWindow, String> {
+    build_window(app, label, title, url, "diff")
+}
+
+/// A diff-like window at its shared remembered spot (`geometry`: "diff" or
+/// "assetdiff"): their labels are unique, so per-window state could never be
+/// restored.
+pub(crate) fn build_window(
+    app: &AppHandle,
+    label: &str,
+    title: &str,
+    url: &str,
+    geometry: &str,
+) -> Result<tauri::WebviewWindow, String> {
     let win = WebviewWindowBuilder::new(app, label, WebviewUrl::App(url.into()))
         .title(title)
         .inner_size(1280.0, 800.0)
         .min_inner_size(700.0, 400.0)
         .visible(false) // shown by wingeom::apply, already at its remembered spot
         .build()
-        .map_err(|e| format!("failed to open diff window: {e}"))?;
-    // One geometry shared by every diff window: their labels are unique, so
-    // per-window state could never be restored.
-    crate::wingeom::apply(&win, "diff");
+        .map_err(|e| format!("failed to open the {geometry} window: {e}"))?;
+    crate::wingeom::apply(&win, geometry);
     Ok(win)
 }
 
 /// Load an app route into an existing window (relative to the page it shows).
-fn navigate_to(win: &tauri::WebviewWindow, url: &str) -> Result<(), String> {
+pub(crate) fn navigate_to(win: &tauri::WebviewWindow, url: &str) -> Result<(), String> {
     let target = win
         .url()
         .map_err(|e| e.to_string())?
@@ -839,11 +850,16 @@ fn navigate_to(win: &tauri::WebviewWindow, url: &str) -> Result<(), String> {
 
 /// A diff window that waits, spinner and file name, while the two sides are
 /// still being prepared: a slow open shows up at once instead of seconds later.
+/// `asset`: the waiting window stands for an asset diff (its title and place).
 #[tauri::command]
-pub async fn open_diff_placeholder(app: AppHandle, title: String) -> Result<String, String> {
+pub async fn open_diff_placeholder(app: AppHandle, title: String, asset: Option<bool>) -> Result<String, String> {
     let label = next_diff_label();
     let url = format!("diff?pending=1&title={}", enc(&title));
-    build_diff_window(&app, &label, &format!("Diff — {title}"), &url)?;
+    if asset.unwrap_or(false) {
+        build_window(&app, &label, &format!("Asset diff — {title}"), &url, "assetdiff")?;
+    } else {
+        build_diff_window(&app, &label, &format!("Diff — {title}"), &url)?;
+    }
     Ok(label)
 }
 

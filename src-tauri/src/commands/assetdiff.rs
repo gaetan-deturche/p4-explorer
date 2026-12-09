@@ -2,7 +2,7 @@
 //! object and property by property, read straight from the files (no editor).
 
 use serde::Serialize;
-use tauri::{AppHandle, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager};
 
 use super::diffwin::{enc, DiffPair};
 use crate::p4::P4Conn;
@@ -152,10 +152,19 @@ pub fn asset_diff_job(job: String) -> Result<AssetJob, String> {
 }
 
 /// Open the asset diff window on the `/assetdiff` route, one window per call.
+/// `into` names a waiting window (see `open_diff_placeholder`) to load it into.
 #[tauri::command]
-pub async fn open_asset_diff_window(app: AppHandle, pair: DiffPair, conn: P4Conn, name: String) -> Result<(), String> {
+pub async fn open_asset_diff_window(
+    app: AppHandle,
+    pair: DiffPair,
+    conn: P4Conn,
+    name: String,
+    into: Option<String>,
+) -> Result<(), String> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let label = format!("assetdiff-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let label = into
+        .filter(|l| app.get_webview_window(l).is_some())
+        .unwrap_or_else(|| format!("assetdiff-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let info_conn = conn.clone();
     let root = tauri::async_runtime::spawn_blocking(move || crate::p4::run(&info_conn, &["info"]))
         .await
@@ -177,14 +186,12 @@ pub async fn open_asset_diff_window(app: AppHandle, pair: DiffPair, conn: P4Conn
         enc(&label),
         if pair.right_editable { "1" } else { "0" },
     );
-    let win = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
-        .title(format!("Asset diff — {}", pair.title))
-        .inner_size(1280.0, 800.0)
-        .min_inner_size(700.0, 400.0)
-        .visible(false) // shown by wingeom::apply, already at its remembered spot
-        .build()
-        .map_err(|e| format!("failed to open asset diff window: {e}"))?;
-    crate::wingeom::apply(&win, "assetdiff");
+    let title = format!("Asset diff — {}", pair.title);
+    if let Some(win) = app.get_webview_window(&label) {
+        let _ = win.set_title(&title);
+        return super::diffwin::navigate_to(&win, &url);
+    }
+    super::diffwin::build_window(&app, &label, &title, &url, "assetdiff")?;
     Ok(())
 }
 
