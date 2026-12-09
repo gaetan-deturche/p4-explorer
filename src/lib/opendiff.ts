@@ -7,7 +7,10 @@
 
 import {
   p4,
+  appLog,
   openDiffWindow,
+  openDiffPlaceholder,
+  failDiffPlaceholder,
   openAssetDiffWindow,
   type CommentTarget,
   type DiffPair,
@@ -59,6 +62,39 @@ function diffPair(conn: P4Conn, src: DiffSource): Promise<DiffPair> {
   }
 }
 
+/** Prepare the two sides and show them in the in-app diff window. When the
+ *  sides take more than half a second (a slow `p4 print`, a busy disk), a
+ *  waiting window with a spinner opens at once and the diff loads into it. A
+ *  slow open is written to the session log by stage. */
+async function openInApp(conn: P4Conn, src: DiffSource, comments: CommentTarget | null): Promise<void> {
+  const name = src.file.split("/").pop() || src.file;
+  const t0 = performance.now();
+  let waiting: Promise<string | null> | null = null;
+  const timer = window.setTimeout(() => {
+    waiting = openDiffPlaceholder(name).catch(() => null);
+  }, 500);
+  let pair: DiffPair;
+  try {
+    pair = await diffPair(conn, src);
+  } catch (e) {
+    window.clearTimeout(timer);
+    const into = waiting ? await waiting : null;
+    if (!into) throw e;
+    await failDiffPlaceholder(into, name, String(e)).catch(() => {});
+    return; // the waiting window says why
+  }
+  window.clearTimeout(timer);
+  const t1 = performance.now();
+  const into = waiting ? await (waiting as Promise<string | null>) : null;
+  await openDiffWindow(pair, conn, comments, into);
+  const t2 = performance.now();
+  if (t2 - t0 > 1000) {
+    appLog(
+      `diff ${name}: sides ${Math.round(t1 - t0)} ms, window ${Math.round(t2 - t1)} ms${into ? " (into the waiting window)" : ""}`,
+    );
+  }
+}
+
 /** Hand the same two sides to the configured external P4DIFF tool instead. */
 async function openExternal(conn: P4Conn, src: DiffSource): Promise<void> {
   switch (src.kind) {
@@ -75,7 +111,7 @@ async function openExternal(conn: P4Conn, src: DiffSource): Promise<void> {
     case "versions":
       // No p4 command compares two arbitrary shelves, so there is nothing to
       // hand an external tool: the in-app window is the only path for this one.
-      return openDiffWindow(await diffPair(conn, src), conn, commentTarget(src));
+      return openInApp(conn, src, commentTarget(src));
   }
 }
 
@@ -129,7 +165,7 @@ export async function openDiff(
         8000,
       );
     } else if (editor.diffTool === "inapp") {
-      await openDiffWindow(await diffPair(conn, src), conn, commentTarget(src));
+      await openInApp(conn, src, commentTarget(src));
     } else {
       await openExternal(conn, src);
     }

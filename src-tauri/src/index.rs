@@ -276,12 +276,44 @@ fn ensure_loaded(state: &AppState, client: &str) -> Arc<Paths> {
     paths
 }
 
+/// Windows background mode for the current thread until dropped: low CPU and,
+/// above all, low I/O priority, so a diff or a window opening is not queued
+/// behind a startup index load or walk on a slow disk (measured: 32 s load and
+/// 36 s walk at startup, a diff taking ~15 s behind them).
+struct Background;
+#[cfg(windows)]
+extern "system" {
+    fn GetCurrentThread() -> isize;
+    fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+}
+impl Background {
+    fn begin() -> Self {
+        #[cfg(windows)]
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), 0x0001_0000); // THREAD_MODE_BACKGROUND_BEGIN
+        }
+        Background
+    }
+}
+impl Drop for Background {
+    fn drop(&mut self) {
+        // The thread goes back to the blocking pool: it must not stay slowed.
+        #[cfg(windows)]
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), 0x0002_0000); // THREAD_MODE_BACKGROUND_END
+        }
+    }
+}
+
 /// Load `client`'s index into memory ahead of the first keystroke.
 #[tauri::command]
 pub async fn index_preload(app: tauri::AppHandle, client: String) -> Result<usize, String> {
-    tauri::async_runtime::spawn_blocking(move || ensure_loaded(&app.state::<AppState>(), &client).len())
-        .await
-        .map_err(|e| format!("index task failed: {e}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        let _bg = Background::begin();
+        ensure_loaded(&app.state::<AppState>(), &client).len()
+    })
+    .await
+    .map_err(|e| format!("index task failed: {e}"))
 }
 
 /// Number of indexed files for a client (0 = needs building). A COUNT query, so
@@ -401,24 +433,25 @@ pub async fn index_build_depot(
 /// stream root), stored under `key`.
 #[tauri::command]
 pub async fn index_build_local(
-    state: State<'_, AppState>,
+    app: tauri::AppHandle,
     key: String,
     root: String,
     root_path: String,
 ) -> Result<usize, String> {
     let walked = key.clone();
-    let paths = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _bg = Background::begin();
         let t = Instant::now();
         let mut out = Vec::new();
         if !root.is_empty() {
             walk_local(std::path::Path::new(&root), root_path.trim_end_matches('/'), &mut out);
         }
         p4::log_note(&format!("index {walked}: walked {} files in {} ms", out.len(), t.elapsed().as_millis()));
-        out
+        store_paths(&state, &key, out)
     })
     .await
-    .map_err(|e| format!("index task failed: {e}"))?;
-    store_paths(&state, &key, paths)
+    .map_err(|e| format!("index task failed: {e}"))?
 }
 
 /// Both halves of a file search over the index, from ONE pass (every substring

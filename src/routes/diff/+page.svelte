@@ -76,6 +76,7 @@
   } from "$lib/mergedoc";
   import {
     p4,
+    appLog,
     diffJob,
     emptyConn,
     openDiffWindow,
@@ -94,6 +95,10 @@
   const leftLabel = params.get("ll") ?? "left";
   const rightLabel = params.get("rl") ?? "right";
   const title = params.get("title") ?? "";
+  /** Opened before the sides were ready: a spinner until the diff is loaded into
+   *  this window, or the reason it could not be prepared. */
+  const waiting = params.get("pending") === "1";
+  const waitError = params.get("error") ?? "";
   /** Only a workspace file can be edited; a printed revision cannot. */
   const editable = params.get("edit") === "1";
   /** Non-empty when the file still owes a resolve, i.e. this diff does NOT show
@@ -1410,6 +1415,7 @@ initSplit(leftText.trim() === "");
   });
 
   onMount(async () => {
+    if (waiting) return; // nothing to read yet: the diff is loaded into this window
     // Before the first diff, so the very first blocks already honour the option.
     await loadOptions();
     // A diff of two review versions carries a job: the connection and the review
@@ -1432,6 +1438,9 @@ initSplit(leftText.trim() === "");
       diskText = r;
       rebuild(r, { region: 0, line: 0, col: 0 });
       loading = false;
+      // From this page's start (window creation or load into a waiting window).
+      const shownAt = Math.round(performance.now());
+      if (shownAt > 1500) appLog(`diff page ${title}: shown ${shownAt} ms after it started loading`);
       void openLeft();
       void openRight();
       if (changes.length) setTimeout(() => goTo(0), 0);
@@ -1662,7 +1671,13 @@ initSplit(leftText.trim() === "");
     </div>
   {/if}
 
-  {#if error}
+  {#if waiting}
+    {#if waitError}
+      <div class="err mono">Could not prepare the diff of {title}: {waitError}</div>
+    {:else}
+      <div class="waiting"><span class="spinner"></span> Preparing the diff of {title}…</div>
+    {/if}
+  {:else if error}
     <div class="err mono">{error}</div>
   {:else if loading || !ds}
     <div class="dim pad">Loading…</div>
@@ -1959,6 +1974,26 @@ initSplit(leftText.trim() === "");
   }
   .pad {
     padding: 12px;
+  }
+  .waiting {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 16px;
+    color: var(--text-dim, #999);
+  }
+  .spinner {
+    width: 14px;
+    height: 14px;
+    border: 2px solid var(--border, #444);
+    border-top-color: var(--accent, #4a7);
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
   }
   .grow {
     flex: 1;

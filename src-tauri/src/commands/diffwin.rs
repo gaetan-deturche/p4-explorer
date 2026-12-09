@@ -4,7 +4,7 @@
 //! side-by-side. The window reads the files back via `read_text_file`.
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::p4::{self, P4Conn};
 
@@ -766,16 +766,20 @@ pub fn diff_job(job: String) -> Result<DiffJob, String> {
 ///
 /// `conn` + `comments` are set only for a diff of a review's versions: with them
 /// the window can read and post Swarm comments on the lines it is showing.
+///
+/// `into` names a waiting window opened by `open_diff_placeholder`: the diff is
+/// loaded into it instead of a new one.
 #[tauri::command]
 pub async fn open_diff_window(
     app: AppHandle,
     pair: DiffPair,
     conn: Option<P4Conn>,
     comments: Option<CommentTarget>,
+    into: Option<String>,
 ) -> Result<(), String> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let label = format!("diff-{n}");
+    let label = into
+        .filter(|l| app.get_webview_window(l).is_some())
+        .unwrap_or_else(next_diff_label);
     let mut job = String::new();
     if let (Some(conn), Some(comments)) = (conn, comments) {
         job = label.clone();
@@ -796,8 +800,22 @@ pub async fn open_diff_window(
         enc(&job),
     );
     let title = format!("Diff — {}", pair.title);
-    let win = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
-        .title(&title)
+    if let Some(win) = app.get_webview_window(&label) {
+        let _ = win.set_title(&title);
+        return navigate_to(&win, &url);
+    }
+    build_diff_window(&app, &label, &title, &url)?;
+    Ok(())
+}
+
+fn next_diff_label() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!("diff-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+fn build_diff_window(app: &AppHandle, label: &str, title: &str, url: &str) -> Result<tauri::WebviewWindow, String> {
+    let win = WebviewWindowBuilder::new(app, label, WebviewUrl::App(url.into()))
+        .title(title)
         .inner_size(1280.0, 800.0)
         .min_inner_size(700.0, 400.0)
         .visible(false) // shown by wingeom::apply, already at its remembered spot
@@ -806,7 +824,34 @@ pub async fn open_diff_window(
     // One geometry shared by every diff window: their labels are unique, so
     // per-window state could never be restored.
     crate::wingeom::apply(&win, "diff");
-    Ok(())
+    Ok(win)
+}
+
+/// Load an app route into an existing window (relative to the page it shows).
+fn navigate_to(win: &tauri::WebviewWindow, url: &str) -> Result<(), String> {
+    let target = win
+        .url()
+        .map_err(|e| e.to_string())?
+        .join(url)
+        .map_err(|e| format!("bad diff url: {e}"))?;
+    win.navigate(target).map_err(|e| format!("failed to load the diff: {e}"))
+}
+
+/// A diff window that waits, spinner and file name, while the two sides are
+/// still being prepared: a slow open shows up at once instead of seconds later.
+#[tauri::command]
+pub async fn open_diff_placeholder(app: AppHandle, title: String) -> Result<String, String> {
+    let label = next_diff_label();
+    let url = format!("diff?pending=1&title={}", enc(&title));
+    build_diff_window(&app, &label, &format!("Diff — {title}"), &url)?;
+    Ok(label)
+}
+
+/// Preparing the diff failed: the waiting window says why instead of spinning.
+#[tauri::command]
+pub async fn fail_diff_placeholder(app: AppHandle, label: String, title: String, error: String) -> Result<(), String> {
+    let Some(win) = app.get_webview_window(&label) else { return Ok(()) };
+    navigate_to(&win, &format!("diff?pending=1&title={}&error={}", enc(&title), enc(&error)))
 }
 
 #[cfg(test)]

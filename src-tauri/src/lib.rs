@@ -118,6 +118,8 @@ pub fn run() {
             commands::swarm_reviews,
             commands::swarm_review_detail,
             commands::swarm_comments,
+            commands::open_diff_placeholder,
+            commands::fail_diff_placeholder,
             commands::swarm_watched_comments,
             commands::swarm_add_comment,
             commands::swarm_edit_comment,

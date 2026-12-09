@@ -581,8 +581,20 @@ export function openDiffWindow(
   pair: DiffPair,
   conn: P4Conn | null = null,
   comments: CommentTarget | null = null,
+  /** A waiting window from `openDiffPlaceholder` to load the diff into. */
+  into: string | null = null,
 ): Promise<void> {
-  return invoke<void>("open_diff_window", { pair, conn, comments });
+  return invoke<void>("open_diff_window", { pair, conn, comments, into });
+}
+
+/** A diff window that shows a spinner while the sides are prepared; returns its label. */
+export function openDiffPlaceholder(title: string): Promise<string> {
+  return invoke<string>("open_diff_placeholder", { title });
+}
+
+/** The waiting window shows why the diff could not be prepared. */
+export function failDiffPlaceholder(label: string, title: string, error: string): Promise<void> {
+  return invoke<void>("fail_diff_placeholder", { label, title, error });
 }
 
 /** One line of an asset diff's tree, in display order: its children follow it
