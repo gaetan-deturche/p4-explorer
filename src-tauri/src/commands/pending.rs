@@ -348,8 +348,19 @@ pub struct Skipped {
     pub line: String,
 }
 
+/// A p4 message that refuses a file ("Can't clobber writable file …").
+fn is_refusal(note: &str) -> bool {
+    let l = note.to_lowercase();
+    ["can't", "cannot", "failed"].iter().any(|w| l.contains(w))
+}
+
 /// The shelved files that did not come back, and the note that explains each:
 /// the one naming its depot path, else its local path, else its file name.
+///
+/// A file p4 still LISTED can have been refused too: an add onto a writable
+/// local copy comes back as a record and then "Can't clobber writable file
+/// <local path>", with the open rolled back (measured on a real report). So a
+/// refusal naming the file by depot or local path counts as skipped as well.
 fn skipped_files(
     wanted: &[String],
     restored: &[String],
@@ -357,23 +368,27 @@ fn skipped_files(
     notes: &[String],
 ) -> Vec<Skipped> {
     let got: std::collections::HashSet<&str> = restored.iter().map(String::as_str).collect();
+    let lower = |s: &str| s.replace('\\', "/").to_lowercase();
+    let refusals: Vec<&String> = notes.iter().filter(|n| is_refusal(n)).collect();
     wanted
         .iter()
-        .filter(|f| !got.contains(f.as_str()))
-        .map(|f| {
-            let lower = |s: &str| s.replace('\\', "/").to_lowercase();
-            let name = f.rsplit('/').next().unwrap_or(f);
-            let keys: Vec<String> = [Some(f.clone()), local.get(f).cloned(), Some(name.to_string())]
-                .into_iter()
-                .flatten()
-                .map(|k| lower(&k))
-                .collect();
-            let line = keys
+        .filter_map(|f| {
+            let paths: Vec<String> = [Some(f.clone()), local.get(f).cloned()].into_iter().flatten().map(|k| lower(&k)).collect();
+            let refused = refusals.iter().find(|n| paths.iter().any(|p| lower(n).contains(p.as_str())));
+            if let Some(n) = refused {
+                return Some(Skipped { file: f.clone(), line: (*n).clone() });
+            }
+            if got.contains(f.as_str()) {
+                return None;
+            }
+            let name = lower(f.rsplit('/').next().unwrap_or(f));
+            let line = paths
                 .iter()
+                .chain(std::iter::once(&name))
                 .find_map(|k| notes.iter().find(|n| lower(n).contains(k.as_str())))
                 .cloned()
                 .unwrap_or_else(|| format!("{f} - not unshelved"));
-            Skipped { file: f.clone(), line }
+            Some(Skipped { file: f.clone(), line })
         })
         .collect()
 }
@@ -494,25 +509,12 @@ pub async fn p4_unshelve(
             args.extend(["-S", s, "-P", p]);
         }
         args.extend(files.iter().map(String::as_str));
-        let (recs, notes) = p4::run_notes(&conn, &args)?;
-        if recs.is_empty() {
-            return Err(if notes.is_empty() {
-                format!("nothing was unshelved from @{change}")
-            } else {
-                notes.join("; ")
-            });
-        }
-        // Ask the STATE, never the message. p4 reports an unshelve as
-        // "...#10 - unshelved, opened for edit" whether or not it left a merge to
-        // settle, and it says nothing about a resolve — verified live. `resolve -n
-        // -c <change>` is exact and scoped to this changelist: files to resolve
-        // come back as records, and "No file(s) to resolve." is a severity-2
-        // warning that `run` drops, so an empty result means genuinely nothing.
-        let mut resolve_args: Vec<&str> = vec!["resolve", "-n", "-c", &change];
-        resolve_args.extend(files.iter().map(String::as_str));
-        let needs_resolve = p4::run(&conn, &resolve_args)
-            .map(|r| !r.is_empty())
-            .unwrap_or(false);
+        // A run where p4 refused EVERY file may come back as an error: its
+        // messages are what the report needs, so they are kept, not thrown.
+        let (recs, notes) = match p4::run_notes(&conn, &args) {
+            Ok(r) => r,
+            Err(e) => (Vec::new(), e.lines().map(str::to_string).filter(|l| !l.trim().is_empty()).collect()),
+        };
         // What was asked for against what p4 opened. A mapped unshelve lands
         // files at other paths, so it cannot be compared this way.
         let skipped = if mapped {
@@ -532,10 +534,34 @@ pub async fn p4_unshelve(
                 .iter()
                 .filter_map(|r| r.get("depotFile").and_then(|v| v.as_str()).map(String::from))
                 .collect();
-            let missing: Vec<String> = wanted.iter().filter(|f| !restored.contains(f)).cloned().collect();
-            let local = if missing.is_empty() { Default::default() } else { local_paths(&conn, &missing) };
+            // Local paths only when something is off: p4 names refused files by them.
+            let clean = notes.is_empty() && wanted.iter().all(|f| restored.contains(f));
+            let local = if clean { Default::default() } else { local_paths(&conn, &wanted) };
             skipped_files(&wanted, &restored, &local, &notes)
         };
+        if recs.is_empty() {
+            // Every file refused (e.g. all onto writable local copies): the report
+            // can force them. Anything else (not in the client view…) stays an error.
+            if skipped.iter().any(|s| is_refusal(&s.line)) {
+                return Ok(UnshelveResult { restored: 0, needs_resolve: false, notes, skipped });
+            }
+            return Err(if notes.is_empty() {
+                format!("nothing was unshelved from @{change}")
+            } else {
+                notes.join("; ")
+            });
+        }
+        // Ask the STATE, never the message. p4 reports an unshelve as
+        // "...#10 - unshelved, opened for edit" whether or not it left a merge to
+        // settle, and it says nothing about a resolve — verified live. `resolve -n
+        // -c <change>` is exact and scoped to this changelist: files to resolve
+        // come back as records, and "No file(s) to resolve." is a severity-2
+        // warning that `run` drops, so an empty result means genuinely nothing.
+        let mut resolve_args: Vec<&str> = vec!["resolve", "-n", "-c", &change];
+        resolve_args.extend(files.iter().map(String::as_str));
+        let needs_resolve = p4::run(&conn, &resolve_args)
+            .map(|r| !r.is_empty())
+            .unwrap_or(false);
         Ok(UnshelveResult { restored: recs.len() as u32, needs_resolve, notes, skipped })
     })
     .await
@@ -1008,5 +1034,25 @@ mod unchanged_tests {
         // No note names it: still listed, with a plain reason.
         let bare = skipped_files(&wanted, &restored, &Default::default(), &[]);
         assert_eq!(bare[0].line, "//d/Main/New.h - not unshelved");
+    }
+
+    #[test]
+    fn a_listed_file_that_p4_refused_is_still_skipped() {
+        // Measured: p4 lists the add, then refuses it by LOCAL path and rolls
+        // the open back; only the error says so.
+        let wanted = vec!["//d/Main/a.cpp".to_string(), "//d/Main/Debug.h".to_string()];
+        let restored = wanted.clone();
+        let local = std::collections::HashMap::from([
+            ("//d/Main/a.cpp".to_string(), r"D:\ws\a.cpp".to_string()),
+            ("//d/Main/Debug.h".to_string(), r"D:\ws\Debug.h".to_string()),
+        ]);
+        let notes = vec![r"Can't clobber writable file D:\ws\Debug.h".to_string()];
+        assert_eq!(
+            skipped_files(&wanted, &restored, &local, &notes),
+            vec![Skipped { file: "//d/Main/Debug.h".into(), line: notes[0].clone() }]
+        );
+        // A warning that names a file without refusing it is not a skip.
+        let fine = vec![r"D:\ws\Debug.h - also opened by someone".to_string()];
+        assert!(skipped_files(&wanted, &restored, &local, &fine).is_empty());
     }
 }
