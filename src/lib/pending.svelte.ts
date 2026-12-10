@@ -52,6 +52,9 @@ let reviews = $state<Record<string, ReviewInfo | null>>({}); // change → Swarm
 // first `p4 opened` lands — an unknown count must not read as "empty", or an
 // action gated on emptiness gets offered on a changelist full of work.
 let openCounts = $state<Record<string, number> | null>(null);
+// Every depot path open in a changelist, from the same `p4 opened`: such a file
+// is not an offline change, whatever the last (slow) offline scan found.
+let openedFiles = $state<Set<string>>(new Set());
 // Pending changelists that hold shelved files. One cheap `changes -s shelved`
 // per load answers it for every CL at once — describing each CL instead would
 // cost one command per row.
@@ -440,12 +443,15 @@ async function runOfflineLoop() {
  *  in the default changelist. */
 function countOpen(recs: P4Record[]): void {
   const next: Record<string, number> = {};
+  const files = new Set<string>();
   for (const r of recs) {
     if (!r.depotFile) continue;
     const c = String(r.change ?? "default");
     next[c] = (next[c] ?? 0) + 1;
+    files.add(String(r.depotFile));
   }
   openCounts = next;
+  openedFiles = files;
 }
 
 /** A line for the confirmation when some files cannot be settled by a revert at
@@ -727,7 +733,15 @@ export const pending = {
     else await pending.openReview(change);
   },
   get offline() {
-    return currentOffline();
+    const rows = currentOffline();
+    // Opened since the scan (checked out here, unshelved, opened in P4V): it is
+    // in its changelist now, so it leaves Offline at the next `p4 opened`
+    // instead of at the next scan, minutes later.
+    return openedFiles.size ? rows.filter((r) => !openedFiles.has(String(r.depotFile))) : rows;
+  },
+  /** Is this depot path open in a changelist (as of the last `p4 opened`)? */
+  isOpened(depotFile: string): boolean {
+    return openedFiles.has(depotFile);
   },
   get newFiles() {
     return newFiles;

@@ -899,12 +899,15 @@
     // click and that — it EXPIRES, which is why it cannot be the only filter:
     // the row used to come back, showing the file in its changelist and here.
     const found = pending.newFiles.filter(
-      (f) => !known.has(String(f.depotFile)) && !pending.isHidden(String(f.depotFile)),
+      (f) =>
+        !known.has(String(f.depotFile)) &&
+        !pending.isHidden(String(f.depotFile)) &&
+        !pending.isOpened(String(f.depotFile)),
     );
     for (const f of found) known.add(String(f.depotFile));
     if (!sync.blockers.length) return found.length ? [...rows, ...found] : rows;
     const extra = sync.blockers
-      .filter((b) => b.depotFile && !known.has(b.depotFile))
+      .filter((b) => b.depotFile && !known.has(b.depotFile) && !pending.isOpened(b.depotFile))
       .map((b) => ({
         depotFile: b.depotFile,
         clientFile: b.clientFile,
