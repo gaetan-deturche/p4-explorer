@@ -921,10 +921,11 @@ export const p4 = {
   sessionLogPath: () => g<string>("session_log_path", {}),
   /** Revert a mixed selection (open files reverted, offline ones cleaned), with
    *  a checked outcome per file. */
-  revertLocal: (conn: P4Conn, files: string[]) =>
+  revertLocal: (conn: P4Conn, files: string[], wipe = false) =>
     g<{ file: string; ok: boolean; how: string; message: string }[]>("p4_revert_local", {
       conn,
       files,
+      wipe,
     }),
   diffLocal: (conn: P4Conn, depotFile: string) => g<string>("p4_diff_local", { conn, depotFile }),
   diffOffline: (conn: P4Conn, depotFile: string) =>
@@ -1013,7 +1014,8 @@ export const p4 = {
   ) => g<string>("open_unreal_diff", { conn, left, right, name, leftRev, rightRev }),
   /** Compare two UE asset files in Auger, read straight from disk. */
   assetDiff: (left: string, right: string, job: string) => invoke<AssetDiff>("asset_diff", { left, right, job }),
-  revert: (conn: P4Conn, depotFile: string) => call("p4_revert", { conn, depotFile }),
+  /** `wipe`: files open for add are deleted from disk (`revert -w`). */
+  revert: (conn: P4Conn, depotFile: string, wipe = false) => call("p4_revert", { conn, depotFile, wipe }),
   /** Blame: every line with the changelist that introduced it. `revSpec` is a
    *  p4 suffix ("#8", "@=1234") or "" for the head revision. */
   /** Blame `file`. `follow` credits lines written before this path was branched
@@ -1035,8 +1037,8 @@ export const p4 = {
   /** The client's pending changelists that hold shelved files. */
   shelvedChanges: (conn: P4Conn) => call("p4_shelved_changes", { conn }),
   /** Revert every file open in a changelist, discarding their local edits. */
-  revertChange: (conn: P4Conn, change: string, depotFiles: string[]) =>
-    call("p4_revert_change", { conn, change, depotFiles }),
+  revertChange: (conn: P4Conn, change: string, depotFiles: string[], wipe = false) =>
+    call("p4_revert_change", { conn, change, depotFiles, wipe }),
   /** Delete an empty pending changelist; p4 refuses if it still holds files. */
   deleteChange: (conn: P4Conn, change: string) => call("p4_delete_change", { conn, change }),
   /** Dry-run an undo (`p4 undo -n`): one row per file, `ok` false for the ones

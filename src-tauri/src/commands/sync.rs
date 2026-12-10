@@ -930,6 +930,8 @@ pub struct RevertOutcome {
 pub async fn p4_revert_local(
     conn: P4Conn,
     files: Vec<String>,
+    // `revert -w`: files open for add are deleted from disk, not left untracked.
+    wipe: Option<bool>,
 ) -> Result<Vec<RevertOutcome>, String> {
     if files.is_empty() {
         return Ok(Vec::new());
@@ -952,11 +954,11 @@ pub async fn p4_revert_local(
         // `p4 clean` that could not replace the file on disk left no trace outside
         // the Commands tab.
         let mut notes: Vec<String> = Vec::new();
-        let mut run_step = |verb: &str, paths: &[String]| {
+        let mut run_step = |verb: &[&str], paths: &[String]| {
             if paths.is_empty() {
                 return;
             }
-            let mut a = vec![verb.to_string()];
+            let mut a: Vec<String> = verb.iter().map(|s| s.to_string()).collect();
             a.extend(paths.iter().cloned());
             let argv: Vec<&str> = a.iter().map(String::as_str).collect();
             match p4::run_notes(&conn, &argv) {
@@ -964,9 +966,9 @@ pub async fn p4_revert_local(
                 Err(e) => notes.push(explain(&e)),
             }
         };
-        run_step("revert", &open);
+        run_step(if wipe.unwrap_or(false) { &["revert", "-w"] } else { &["revert"] }, &open);
         let offline: Vec<String> = files.iter().filter(|f| !open.contains(f)).cloned().collect();
-        run_step("clean", &offline);
+        run_step(&["clean"], &offline);
 
         // Verify: still open, or still differing from the depot?
         let mut args = vec!["opened"];

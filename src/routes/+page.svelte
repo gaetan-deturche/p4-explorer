@@ -716,10 +716,10 @@
       { label: openInLabel, action: () => openLocalInEditor(file.depotFile) },
       {
         label: "Show in File Explorer",
-        action: () => void revealLocal(file.depotFile, file.clientFile),
+        action: () => void revealLocal(file.depotFile, String(file.localFile ?? "")),
       },
       { label: "", sep: true },
-      copyMenu(file.depotFile, file.clientFile),
+      copyMenu(file.depotFile, String(file.localFile ?? "")),
       { label: "", sep: true },
       { label: patchLabel, action: () => generatePatch("", sel) },
       {
@@ -963,8 +963,14 @@
     const recs = await p4.fstat(conn, depotFile).catch(() => [] as P4Record[]);
     return String(recs[0]?.clientFile ?? "");
   }
+  /** A path known from a p4 record, if it is one on disk: `p4 opened` gives
+   *  `clientFile` in client syntax (`//client/...`), which Explorer took as a
+   *  network path. Those are looked up instead. */
+  function diskPath(known?: string): string {
+    return known && !known.startsWith("//") ? known : "";
+  }
   async function copyWorkspacePath(depotFile: string, known?: string) {
-    const local = known || (await localPathOf(depotFile));
+    const local = diskPath(known) || (await localPathOf(depotFile));
     if (local) copied(local, "workspace path");
     else setError("This file has no workspace path here.");
   }
@@ -974,7 +980,7 @@
    *  to select, and revealing the folder it belongs to says more than an error
    *  does — it is usually the answer to "where is this?" anyway. */
   async function revealLocal(depotFile: string, known?: string) {
-    const local = known || (await localPathOf(depotFile));
+    const local = diskPath(known) || (await localPathOf(depotFile));
     if (!local) {
       setError("This file has no workspace path here.");
       return;
@@ -1985,7 +1991,7 @@
       {
         label: openInLabel,
         action: () => {
-          const local = f.clientFile;
+          const local = diskPath(f.clientFile);
           if (local) editorOpen(() => editor.openLocal(local));
           else if (f.depotFile) openLocalInEditor(f.depotFile);
         },

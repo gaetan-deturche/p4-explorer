@@ -611,6 +611,12 @@ fn parse_tagged(
         }
         records.push(obj.clone());
     }
+    // Refusals the p4 CLIENT raises while writing files ("Can't clobber writable
+    // file <path>") are plain text on stderr, never in the tagged output: without
+    // them an unshelve that skipped a file read as complete (measured).
+    if keep_warnings {
+        errors.extend(p4_text(stderr).lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from));
+    }
 
     if records.is_empty() {
         if !errors.is_empty() {
@@ -930,6 +936,23 @@ mod resolve_tests {
     #[test]
     fn a_record_with_no_resolves_yields_none() {
         assert!(pending_resolve(&Record::new()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod notes_tests {
+    #[test]
+    fn a_client_side_refusal_on_stderr_is_a_note() {
+        // An unshelve that opened one file and could not write another: the
+        // record is on stdout, the refusal only on stderr (seen live, exit 1).
+        let stdout = br#"{"depotFile":"//d/a.cpp","action":"edit"}"#;
+        let stderr = b"Can't clobber writable file D:\\ws\\Debug.h\r\n";
+        let (recs, notes) = super::parse_tagged(stdout, false, stderr, true).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(notes, vec![r"Can't clobber writable file D:\ws\Debug.h".to_string()]);
+        // Commands read only for their data keep ignoring it.
+        let (_, quiet) = super::parse_tagged(stdout, false, stderr, false).unwrap();
+        assert!(quiet.is_empty());
     }
 }
 

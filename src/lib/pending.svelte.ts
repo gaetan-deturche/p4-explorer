@@ -576,6 +576,47 @@ function makeOfflineNow(file: string, record: P4Record): () => void {
  *  files, and the alternative — handing p4 `//...` and letting `-c` filter it —
  *  expands the whole depot through the client view. Measured at 119 SECONDS on
  *  this user's workspace, during which the app looks like it did nothing. */
+/** Which of these depot paths are open for add, from the cached changelist lists. */
+function openedForAdd(files: string[]): string[] {
+  const client = h?.conn().client ?? "";
+  const want = new Set(files);
+  const out: string[] = [];
+  for (const r of currentPendingRows()) {
+    for (const f of loadClFilesCache(client, String(r.change)) ?? []) {
+      if (want.has(String(f.depotFile)) && f.action === "add") out.push(String(f.depotFile));
+    }
+  }
+  return out;
+}
+
+/** Confirm a revert and run it. When files open for add are among them, the
+ *  dialog offers to delete them from disk too (`revert -w`): otherwise they stay
+ *  behind as untracked writable files, which a later unshelve refuses to
+ *  overwrite. Unticked by default — a new file exists nowhere else. */
+async function confirmRevert(
+  files: string[],
+  msg: string,
+  title: string,
+  ok: string,
+  note: string,
+  run: (wipe: boolean) => Promise<unknown>,
+  opts?: { optimistic?: () => () => void },
+) {
+  if (!h || !h.connected()) return;
+  const adds = openedForAdd(files);
+  if (!adds.length) return pending.action(() => run(false), msg, title, ok, note, opts);
+  const n = adds.length;
+  const answer = await h.askOption(
+    `${msg}\n\n${n === 1 ? "One file is" : `${n} files are`} open for add: a revert leaves ${n === 1 ? "it on disk as an untracked file" : "them on disk as untracked files"}.`,
+    title,
+    ok,
+    `Also delete the added file${n === 1 ? "" : "s"} from disk`,
+    false,
+  );
+  if (!answer.ok) return;
+  await pending.mutate(() => run(answer.option), note, { label: title, ...opts });
+}
+
 function changelistFiles(change: string): string[] {
   const client = h?.conn().client ?? "";
   const shown = h?.rowsOf(change) ?? [];
@@ -1024,12 +1065,13 @@ export const pending = {
     const count = files.length
       ? `${files.length} file${files.length === 1 ? "" : "s"} in ${what}`
       : `every file in ${what}`;
-    pending.action(
-      () => p4.revertChange(h!.conn(), change, files),
+    void confirmRevert(
+      files,
       `Revert ${count}?\n\nTheir local changes are discarded and cannot be recovered. The changelist itself stays (delete it separately).`,
       "Revert changelist",
       "Revert all",
       "Changelist reverted.",
+      (wipe) => p4.revertChange(h!.conn(), change, files, wipe),
       { optimistic: () => forgetFiles(files) },
     );
   },
@@ -1145,7 +1187,13 @@ export const pending = {
     // A function when the message can only be written once the action has run
     // (an undo names the changelist it just created).
     okNotice: string | (() => string),
-    opts?: { refresh?: boolean; optimistic?: () => () => void; label?: string },
+    opts?: {
+      refresh?: boolean;
+      optimistic?: () => () => void;
+      label?: string;
+      /** The command ran but only partly worked: show the message as a warning. */
+      partly?: () => boolean;
+    },
   ) {
     if (!h || !h.connected()) return;
     lastWriteAt = Date.now(); // keep the offline scan off the server while we write
@@ -1162,7 +1210,9 @@ export const pending = {
         // server, despite the help offering it to "the owner of the process id".
         await p4.cancelOfflineScan().catch(() => {});
         await runFn();
-        h!.setNotice(typeof okNotice === "string" ? okNotice : okNotice());
+        const said = typeof okNotice === "string" ? okNotice : okNotice();
+        if (opts?.partly?.()) h!.setError(said);
+        else h!.setNotice(said);
         if (opts?.refresh !== false) await h!.refresh();
       } catch (e) {
         rollback?.();
@@ -1394,6 +1444,7 @@ Remove the shelf and submit?`,
                   ? " — some need a resolve before they can be submitted."
                   : ".")
             : `Unshelved @${change}.`,
+        { partly: () => !!lastUnshelve?.skipped.length },
       );
       if (lastUnshelve) openUnshelveReport(change, (lastUnshelve as UnshelveResult).skipped);
       if (mapping) await pending.offerMapped(change, only, mapping);
@@ -1657,12 +1708,13 @@ Remove the shelf and submit?`,
   },
 
   revert(file: string) {
-    pending.action(
-      () => p4.revert(h!.conn(), file),
+    void confirmRevert(
+      [file],
       `${file}\n\nRevert this file? Your local changes will be discarded.`,
       "Revert file",
       "Revert",
       "File reverted.",
+      (wipe) => p4.revert(h!.conn(), file, wipe),
       { optimistic: () => forgetFiles([file]) },
     );
   },
@@ -1994,14 +2046,20 @@ Remove the shelf and submit?`,
     if (!files.length) return;
     const n = files.length;
     const list = n <= 5 ? files.join("\n") : `${n} files`;
-    await pending.action(
-      async () => {
+    await confirmRevert(
+      files,
+      `${list}\n\nRevert? Opened files are reverted, offline files restored to their depot state — your local changes are DISCARDED.` +
+        twinWarning(files),
+      "Revert files",
+      "Revert",
+      `Reverted ${n} file${n === 1 ? "" : "s"}.`,
+      async (wipe) => {
         // One command that splits the selection by asking p4 which files are
         // open, then checks the result of each. The split used to come from the
         // cached offline list and nothing was verified, so a file the cache had
         // not seen was sent to `p4 revert` — a no-op with exit status 0 for a
         // file that is not open — and the row simply came back at the next scan.
-        const results = await p4.revertLocal(h!.conn(), files);
+        const results = await p4.revertLocal(h!.conn(), files, wipe);
         const failed = results.filter((r) => !r.ok);
         // p4 can complain about a file it nonetheless left clean; that is a notice,
         // not a failure, but it must not be silent either.
@@ -2025,11 +2083,6 @@ Remove the shelf and submit?`,
           );
         }
       },
-      `${list}\n\nRevert? Opened files are reverted, offline files restored to their depot state — your local changes are DISCARDED.` +
-        twinWarning(files),
-      "Revert files",
-      "Revert",
-      `Reverted ${n} file${n === 1 ? "" : "s"}.`,
       { optimistic: () => forgetFiles(files) },
     );
     void pending.scanOffline();

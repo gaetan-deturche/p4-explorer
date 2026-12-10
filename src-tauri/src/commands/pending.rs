@@ -61,6 +61,30 @@ pub async fn p4_opened(conn: P4Conn, change: String) -> Res {
     Ok(recs)
 }
 
+/// Depot path -> where this workspace's view puts it, whether or not the file
+/// exists anywhere yet (`p4 where`: `path` is the local syntax).
+fn where_paths(conn: &P4Conn, depot: &[String]) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    for chunk in depot.chunks(200) {
+        let mut args: Vec<&str> = vec!["where"];
+        args.extend(chunk.iter().map(String::as_str));
+        let Ok(recs) = p4::run(conn, &args) else { continue };
+        for r in recs {
+            let (Some(d), Some(p)) = (
+                r.get("depotFile").and_then(|v| v.as_str()),
+                r.get("path").and_then(|v| v.as_str()),
+            ) else {
+                continue;
+            };
+            // An unmapped (`-//…`) line names no place on disk.
+            if r.get("unmap").is_none() {
+                out.insert(d.to_string(), p.to_string());
+            }
+        }
+    }
+    out
+}
+
 /// Depot path -> the file it maps to on THIS machine.
 ///
 /// `p4 opened` reports `clientFile` in CLIENT syntax (`//client/path`), which is
@@ -238,8 +262,10 @@ pub async fn p4_shelved_changes(conn: P4Conn) -> Res {
 /// has since moved to another changelist. Empty = fall back to `//...`, which is
 /// slow but complete.
 #[tauri::command]
-pub async fn p4_revert_change(conn: P4Conn, change: String, depot_files: Vec<String>) -> Res {
-    run(conn, revert_change_args(&["revert"], &change, depot_files)).await
+pub async fn p4_revert_change(conn: P4Conn, change: String, depot_files: Vec<String>, wipe: Option<bool>) -> Res {
+    // `-w`: files open for add are deleted from disk, not left untracked.
+    let head: &[&str] = if wipe.unwrap_or(false) { &["revert", "-w"] } else { &["revert"] };
+    run(conn, revert_change_args(head, &change, depot_files)).await
 }
 
 /// The same, keeping the workspace content (`-k`): the files leave the
@@ -535,8 +561,14 @@ pub async fn p4_unshelve(
                 .filter_map(|r| r.get("depotFile").and_then(|v| v.as_str()).map(String::from))
                 .collect();
             // Local paths only when something is off: p4 names refused files by them.
+            // A refused ADD exists nowhere yet (not in the depot, its open rolled
+            // back), so fstat knows no path for it: `p4 where` maps it anyway.
             let clean = notes.is_empty() && wanted.iter().all(|f| restored.contains(f));
-            let local = if clean { Default::default() } else { local_paths(&conn, &wanted) };
+            let mut local = if clean { Default::default() } else { local_paths(&conn, &wanted) };
+            if !clean {
+                let unmapped: Vec<String> = wanted.iter().filter(|f| !local.contains_key(*f)).cloned().collect();
+                local.extend(where_paths(&conn, &unmapped));
+            }
             skipped_files(&wanted, &restored, &local, &notes)
         };
         if recs.is_empty() {
@@ -562,7 +594,13 @@ pub async fn p4_unshelve(
         let needs_resolve = p4::run(&conn, &resolve_args)
             .map(|r| !r.is_empty())
             .unwrap_or(false);
-        Ok(UnshelveResult { restored: recs.len() as u32, needs_resolve, notes, skipped })
+        // p4 lists a refused file among the unshelved ones: it was not opened.
+        let refused_listed = skipped
+            .iter()
+            .filter(|s| recs.iter().any(|r| r.get("depotFile").and_then(|v| v.as_str()) == Some(s.file.as_str())))
+            .count();
+        let restored = recs.len().saturating_sub(refused_listed) as u32;
+        Ok(UnshelveResult { restored, needs_resolve, notes, skipped })
     })
     .await
     .map_err(|e| format!("unshelve task failed: {e}"))?
@@ -776,7 +814,10 @@ pub async fn p4_set_description(
 
 /// Revert an opened file, discarding local changes (`p4 revert <file>`).
 #[tauri::command]
-pub async fn p4_revert(conn: P4Conn, depot_file: String) -> Res {
+pub async fn p4_revert(conn: P4Conn, depot_file: String, wipe: Option<bool>) -> Res {
+    if wipe.unwrap_or(false) {
+        return run(conn, v(&["revert", "-w", &depot_file])).await;
+    }
     run(conn, v(&["revert", &depot_file])).await
 }
 
