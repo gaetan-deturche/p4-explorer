@@ -16,6 +16,7 @@ import {
   type DiffPair,
   type P4Conn,
   type VersionRef,
+  type WaitKind,
 } from "$lib/p4";
 import { editor, isUnrealAsset, unrealAssetName } from "$lib/editor.svelte";
 
@@ -73,30 +74,50 @@ export async function openInApp(
   asset = false,
 ): Promise<void> {
   const name = src.file.split("/").pop() || src.file;
+  await inWaitingWindow(
+    name,
+    asset ? "asset" : "diff",
+    () => diffPair(conn, src),
+    (pair, into) =>
+      asset
+        ? openAssetDiffWindow(pair, conn, unrealAssetName(src.file), into)
+        : openDiffWindow(pair, conn, comments, into),
+  );
+}
+
+/** Prepare, then show: the one way every diff and resolve window opens. When
+ *  `prepare` takes more than half a second, a waiting window with a spinner
+ *  opens at once and `show` loads into it (`into`); a failure is shown there.
+ *  A slow open is logged by stage. */
+export async function inWaitingWindow<T>(
+  name: string,
+  kind: WaitKind,
+  prepare: () => Promise<T>,
+  show: (value: T, into: string | null) => Promise<void>,
+): Promise<void> {
   const t0 = performance.now();
   let waiting: Promise<string | null> | null = null;
   const timer = window.setTimeout(() => {
-    waiting = openDiffPlaceholder(name, asset).catch(() => null);
+    waiting = openDiffPlaceholder(name, kind).catch(() => null);
   }, 500);
-  let pair: DiffPair;
+  let value: T;
   try {
-    pair = await diffPair(conn, src);
+    value = await prepare();
   } catch (e) {
     window.clearTimeout(timer);
     const into = waiting ? await waiting : null;
     if (!into) throw e;
-    await failDiffPlaceholder(into, name, String(e)).catch(() => {});
+    await failDiffPlaceholder(into, name, String(e), kind).catch(() => {});
     return; // the waiting window says why
   }
   window.clearTimeout(timer);
   const t1 = performance.now();
   const into = waiting ? await (waiting as Promise<string | null>) : null;
-  if (asset) await openAssetDiffWindow(pair, conn, unrealAssetName(src.file), into);
-  else await openDiffWindow(pair, conn, comments, into);
+  await show(value, into);
   const t2 = performance.now();
   if (t2 - t0 > 1000) {
     appLog(
-      `diff ${name}: sides ${Math.round(t1 - t0)} ms, window ${Math.round(t2 - t1)} ms${into ? " (into the waiting window)" : ""}`,
+      `${kind} ${name}: prepared in ${Math.round(t1 - t0)} ms, window ${Math.round(t2 - t1)} ms${into ? " (into the waiting window)" : ""}`,
     );
   }
 }

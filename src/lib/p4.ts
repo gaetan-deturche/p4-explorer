@@ -587,14 +587,22 @@ export function openDiffWindow(
   return invoke<void>("open_diff_window", { pair, conn, comments, into });
 }
 
-/** A diff window that shows a spinner while the sides are prepared; returns its label. */
-export function openDiffPlaceholder(title: string, asset = false): Promise<string> {
-  return invoke<string>("open_diff_placeholder", { title, asset });
+/** Which window a waiting window stands for: its title, place and wording. */
+export type WaitKind = "diff" | "asset" | "merge";
+
+/** A window that shows a spinner while its content is prepared; returns its label. */
+export function openDiffPlaceholder(title: string, kind: WaitKind = "diff"): Promise<string> {
+  return invoke<string>("open_diff_placeholder", { title, kind });
 }
 
-/** The waiting window shows why the diff could not be prepared. */
-export function failDiffPlaceholder(label: string, title: string, error: string): Promise<void> {
-  return invoke<void>("fail_diff_placeholder", { label, title, error });
+/** The waiting window shows why its content could not be prepared. */
+export function failDiffPlaceholder(
+  label: string,
+  title: string,
+  error: string,
+  kind: WaitKind = "diff",
+): Promise<void> {
+  return invoke<void>("fail_diff_placeholder", { label, title, error, kind });
 }
 
 /** One line of an asset diff's tree, in display order: its children follow it

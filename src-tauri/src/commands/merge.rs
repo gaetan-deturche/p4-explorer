@@ -298,18 +298,29 @@ pub async fn merge_external(app: AppHandle, id: String) -> Result<String, String
 }
 
 /// Open the in-app resolve window on the `/merge` route for job `id`.
+///
+/// `into` names a waiting window opened by `open_diff_placeholder`: the merge is
+/// loaded into it instead of a new one, exactly as a diff is.
 #[tauri::command]
 pub async fn open_merge_window(
     app: AppHandle,
     window: tauri::Window,
     id: String,
     name: String,
+    into: Option<String>,
 ) -> Result<(), String> {
     parents().lock().unwrap().insert(id.clone(), window.label().to_string());
-    let label = format!("merge-{id}");
     let url = format!("merge?id={id}");
+    let title = format!("Resolve — {name}");
+    use tauri::Manager;
+    if let Some(win) = into.and_then(|l| app.get_webview_window(&l)) {
+        let _ = win.set_title(&title);
+        super::diffwin::hand_over(&app, win.label(), url);
+        return Ok(());
+    }
+    let label = format!("merge-{id}");
     let win = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
-        .title(format!("Resolve — {name}"))
+        .title(title)
         .inner_size(1400.0, 880.0)
         .min_inner_size(800.0, 480.0)
         .visible(false) // shown by wingeom::apply, already at its remembered spot

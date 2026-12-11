@@ -99,6 +99,8 @@
    *  this window, or the reason it could not be prepared. */
   const waiting = params.get("pending") === "1";
   const waitError = params.get("error") ?? "";
+  /** What the waiting window will show: a resolve loads into it too. */
+  const waitWhat = params.get("what") === "merge" ? "merge" : "diff";
   /** Only a workspace file can be edited; a printed revision cannot. */
   const editable = params.get("edit") === "1";
   /** Non-empty when the file still owes a resolve, i.e. this diff does NOT show
@@ -1608,6 +1610,7 @@ initSplit(leftText.trim() === "");
 <div class="wrap">
   <div class="bar">
     <span class="name mono">{title}</span>
+    {#if !waiting}
     <span class="dim">
       {changes.length} change{changes.length === 1 ? "" : "s"}{editable
         ? dirty
@@ -1615,7 +1618,9 @@ initSplit(leftText.trim() === "");
           : ""
         : " · read-only"}
     </span>
+    {/if}
     <span class="grow"></span>
+    {#if !waiting}
     <label class="opt" title="Ignore whitespace: lines that differ only in spaces, tabs or indentation count as unchanged. The text shown is always the real text.">
       <input type="checkbox" checked={ignoreWs} onchange={(e) => setIgnoreWs(e.currentTarget.checked)} />
       ignore spaces
@@ -1637,6 +1642,7 @@ initSplit(leftText.trim() === "");
     <span class="legend dim">
       <span class="chip add">+ local</span><span class="chip del">− other side</span>
     </span>
+    {/if}
     {#if target && threads.length}
       <button
         class:on={showComments}
@@ -1697,9 +1703,9 @@ initSplit(leftText.trim() === "");
 
   {#if waiting}
     {#if waitError}
-      <div class="err mono">Could not prepare the diff of {title}: {waitError}</div>
+      <div class="err mono">Could not prepare the {waitWhat} of {title}: {waitError}</div>
     {:else}
-      <div class="waiting"><span class="spinner"></span> Preparing the diff of {title}…</div>
+      <div class="waiting"><span class="spinner"></span> Preparing the {waitWhat} of {title}…</div>
     {/if}
   {:else if error}
     <div class="err mono">{error}</div>

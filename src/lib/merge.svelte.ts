@@ -5,6 +5,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { p4, type P4Conn } from "$lib/p4";
 import { editor } from "$lib/editor.svelte";
+import { inWaitingWindow } from "$lib/opendiff";
 
 type Hooks = {
   conn: () => P4Conn;
@@ -27,7 +28,7 @@ export const merges = {
     if (!h || !h.connected()) return;
     const name = depotFile.split("/").pop() || depotFile;
     try {
-      await hand(await p4.mergeStartResolve(h.conn(), depotFile), name);
+      await start(() => p4.mergeStartResolve(h!.conn(), depotFile), name);
     } catch (e) {
       h.setError(String(e));
     }
@@ -38,17 +39,19 @@ export const merges = {
     if (!h || !h.connected()) return;
     const name = `${depotFile.split("/").pop() || depotFile} #${hunkIndex}`;
     try {
-      await hand(await p4.mergeStartPatch(h.conn(), patchPath, depotFile, hunkIndex), name);
+      await start(() => p4.mergeStartPatch(h!.conn(), patchPath, depotFile, hunkIndex), name);
     } catch (e) {
       h.setError(String(e));
     }
   },
 };
 
-/** Route a prepared merge to whichever tool the user prefers. */
-async function hand(id: string, name: string) {
+/** Prepare a merge and route it to whichever tool the user prefers. The in-app
+ *  window opens exactly like a diff window: waiting at once on a slow prepare. */
+async function start(prepare: () => Promise<string>, name: string) {
   if (!h) return;
   if (editor.mergeTool === "external") {
+    const id = await prepare();
     h.setNotice("Waiting for P4MERGE…", 6000);
     const r = await p4.mergeExternal(id);
     if (r === "cancelled" || r === "unchanged") {
@@ -59,7 +62,9 @@ async function hand(id: string, name: string) {
     await afterMerge();
     return;
   }
-  await invoke<void>("open_merge_window", { id, name });
+  await inWaitingWindow(name, "merge", prepare, (id, into) =>
+    invoke<void>("open_merge_window", { id, name, into }),
+  );
 }
 
 /** Pick up the new state once a merge has been written. */

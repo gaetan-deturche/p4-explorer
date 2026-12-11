@@ -862,26 +862,39 @@ pub fn take_diff_redirect(label: String) -> Option<String> {
     diff_redirects().lock().ok()?.remove(&label)
 }
 
-/// A diff window that waits, spinner and file name, while the two sides are
-/// still being prepared: a slow open shows up at once instead of seconds later.
-/// `asset`: the waiting window stands for an asset diff (its title and place).
+/// A window that waits, spinner and file name, while its content is still being
+/// prepared: a slow open shows up at once instead of seconds later. `kind`
+/// ("diff", "asset" or "merge") is the window it stands for: title and place.
 #[tauri::command]
-pub async fn open_diff_placeholder(app: AppHandle, title: String, asset: Option<bool>) -> Result<String, String> {
+pub async fn open_diff_placeholder(app: AppHandle, title: String, kind: Option<String>) -> Result<String, String> {
     let label = next_diff_label();
-    let url = format!("diff?pending=1&title={}", enc(&title));
-    if asset.unwrap_or(false) {
-        build_window(&app, &label, &format!("Asset diff — {title}"), &url, "assetdiff")?;
-    } else {
-        build_diff_window(&app, &label, &format!("Diff — {title}"), &url)?;
-    }
+    let kind = kind.unwrap_or_default();
+    let url = format!("diff?pending=1&what={}&title={}", enc(&kind), enc(&title));
+    match kind.as_str() {
+        "asset" => build_window(&app, &label, &format!("Asset diff — {title}"), &url, "assetdiff")?,
+        "merge" => build_window(&app, &label, &format!("Resolve — {title}"), &url, "merge")?,
+        _ => build_diff_window(&app, &label, &format!("Diff — {title}"), &url)?,
+    };
     Ok(label)
 }
 
-/// Preparing the diff failed: the waiting window says why instead of spinning.
+/// Preparing failed: the waiting window says why instead of spinning.
 #[tauri::command]
-pub async fn fail_diff_placeholder(app: AppHandle, label: String, title: String, error: String) -> Result<(), String> {
+pub async fn fail_diff_placeholder(
+    app: AppHandle,
+    label: String,
+    title: String,
+    error: String,
+    kind: Option<String>,
+) -> Result<(), String> {
     if app.get_webview_window(&label).is_some() {
-        hand_over(&app, &label, format!("diff?pending=1&title={}&error={}", enc(&title), enc(&error)));
+        let url = format!(
+            "diff?pending=1&what={}&title={}&error={}",
+            enc(&kind.unwrap_or_default()),
+            enc(&title),
+            enc(&error)
+        );
+        hand_over(&app, &label, url);
     }
     Ok(())
 }
