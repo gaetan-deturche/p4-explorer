@@ -93,6 +93,7 @@
     return out;
   });
   function clickFile(file: string, e: MouseEvent | KeyboardEvent) {
+    clearShelved();
     if (e.shiftKey && anchor) {
       const a = orderedFiles.indexOf(anchor);
       const b = orderedFiles.indexOf(file);
@@ -114,6 +115,7 @@
   function clearSelection() {
     selected = new Set();
     anchor = null;
+    clearShelved();
   }
 
   // --- shelved selection -----------------------------------------------------
@@ -125,6 +127,12 @@
   let shelvedOf = $state(""); // which changelist's shelf the selection is in
   let shelvedSel = $state<Set<string>>(new Set());
   let shelvedAnchor: string | null = null;
+  // Only one of the two selections shows at a time.
+  function clearShelved() {
+    shelvedOf = "";
+    shelvedSel = new Set();
+    shelvedAnchor = null;
+  }
 
   /** The shelved rows of `change`, in display order — the range a shift-click
    *  spans. */
@@ -132,6 +140,8 @@
     return (cls[change]?.shelved ?? []).map((f) => String(f.depotFile));
   }
   function clickShelved(change: string, file: string, e: MouseEvent | KeyboardEvent) {
+    selected = new Set();
+    anchor = null;
     if (change !== shelvedOf) {
       // A different shelf: start over there.
       shelvedOf = change;
@@ -175,6 +185,7 @@
     marqStart = { x: e.clientX, y: e.clientY };
     marqBase = additive ? new Set(selected) : new Set();
     if (!additive) clearSelection();
+    else clearShelved();
     window.addEventListener("mousemove", bodyMouseMove);
     window.addEventListener("mouseup", bodyMouseUp);
   }
@@ -514,6 +525,7 @@
       fdiff = {};
       selected = new Set();
       anchor = null;
+      clearShelved();
     }
     const forced = key !== lastKey;
     lastKey = key;
@@ -733,6 +745,7 @@
                     if (f.depotFile && !selected.has(f.depotFile)) {
                       selected = new Set([f.depotFile]);
                       anchor = f.depotFile;
+                      clearShelved();
                     }
                     onOfflineContext(f, e, [...selected]);
                   }
@@ -828,6 +841,7 @@
         if (!selected.has(f.depotFile)) {
           selected = new Set([f.depotFile]);
           anchor = f.depotFile;
+          clearShelved();
         }
         onFileContext(f, change, e, [...selected]);
       } else if (onShelvedContext) {
@@ -839,6 +853,8 @@
           shelvedOf = change;
           shelvedSel = new Set([f.depotFile]);
           shelvedAnchor = f.depotFile;
+          selected = new Set();
+          anchor = null;
         }
         onShelvedContext(f, change, e, [...shelvedSel]);
       }

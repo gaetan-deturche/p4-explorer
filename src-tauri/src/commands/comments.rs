@@ -4,7 +4,9 @@
 //! and `/api/v11` have no comments route):
 //!
 //!   GET   /api/v9/comments?topic=reviews/{id}   every comment on the review
-//!   POST  /api/v9/comments                      a new comment or a reply
+//!   POST  /comments/add                         a new comment or a reply (the
+//!                                               website's route: the API's
+//!                                               POST refuses anchored comments)
 //!   PATCH /api/v9/comments/{id}                 edit the body, move the task
 //!                                               state, archive the thread
 //!
@@ -271,6 +273,62 @@ pub async fn swarm_watched_comments(conn: P4Conn, watched: Vec<Watched>) -> Resu
     .map_err(|e| format!("swarm task failed: {e}"))?
 }
 
+/// The comment context as the website sends it, read back from a reply it
+/// posted (comment 17541): the anchor plus `review`, `md5` (of the depot path),
+/// `name` and `line`.
+fn web_context(a: &CommentAnchor, review: u64, on_change: bool) -> serde_json::Map<String, serde_json::Value> {
+    use serde_json::json;
+    let mut c = serde_json::Map::new();
+    if !a.file.is_empty() {
+        c.insert("file".into(), json!(a.file));
+        c.insert("md5".into(), json!(format!("{:x}", md5::compute(a.file.as_bytes()))));
+        c.insert("name".into(), json!(a.file.rsplit('/').next().unwrap_or(&a.file)));
+        if !on_change {
+            c.insert("version".into(), json!(a.version));
+            c.insert("review".into(), json!(review));
+        }
+    }
+    if a.left_line > 0 {
+        c.insert("leftLine".into(), json!(a.left_line));
+    }
+    if a.right_line > 0 {
+        c.insert("rightLine".into(), json!(a.right_line));
+    }
+    let line = if a.right_line > 0 { a.right_line } else { a.left_line };
+    if line > 0 {
+        c.insert("line".into(), json!(line));
+    }
+    if !a.content.is_empty() {
+        c.insert("content".into(), json!(a.content));
+    }
+    if a.parent > 0 {
+        c.insert("comment".into(), json!(a.parent));
+    }
+    c
+}
+
+/// The website route's refusal: `{"isValid":false,"messages":{"body":{"isEmpty":
+/// "Value is required and can't be empty"}}}` (measured).
+fn web_messages(v: &serde_json::Value) -> String {
+    let mut out = Vec::new();
+    if let Some(m) = v.get("messages").and_then(|m| m.as_object()) {
+        for (field, msgs) in m {
+            match msgs {
+                serde_json::Value::Object(o) => {
+                    out.extend(o.values().filter_map(|t| t.as_str()).map(|t| format!("{field}: {t}")))
+                }
+                serde_json::Value::String(t) => out.push(format!("{field}: {t}")),
+                other => out.push(format!("{field}: {other}")),
+            }
+        }
+    }
+    if out.is_empty() {
+        "the comment was not saved".into()
+    } else {
+        out.join("; ")
+    }
+}
+
 /// Post a comment: on the review as a whole, on a line of one version's diff, or
 /// as a reply in an existing thread.
 #[tauri::command]
@@ -290,38 +348,34 @@ pub async fn swarm_add_comment(
         // A reply to a changelist-page comment goes back to that page.
         let topic = topic.filter(|t| t.starts_with("changes/")).unwrap_or_else(|| format!("reviews/{review}"));
         let on_change = topic.starts_with("changes/");
-        let mut form: Vec<(String, String)> = vec![("topic".into(), topic), ("body".into(), body)];
+        let mut form: Vec<(String, String)> = vec![
+            ("topic".into(), topic),
+            ("user".into(), sw.user.clone()),
+            ("body".into(), body),
+        ];
         // "comment" is the default; only a real task state is worth sending, and
         // Swarm rejects a transition it does not allow (it names the legal ones).
         if !task_state.is_empty() && task_state != "comment" {
             form.push(("taskState".into(), task_state));
         }
         if let Some(a) = anchor {
-            // A reply to an UNANCHORED comment has a parent and nothing else:
-            // sending an empty file would fail Swarm's context check, which
-            // reads the path from p4.
-            if !a.file.is_empty() {
-                form.push(("context[file]".into(), a.file));
-                if !on_change {
-                    form.push(("context[version]".into(), a.version.to_string()));
-                }
-            }
-            if a.right_line > 0 {
-                form.push(("context[rightLine]".into(), a.right_line.to_string()));
-            }
-            if a.left_line > 0 {
-                form.push(("context[leftLine]".into(), a.left_line.to_string()));
-            }
-            for line in a.content {
-                form.push(("context[content][]".into(), line));
-            }
-            if a.parent > 0 {
-                form.push(("context[comment]".into(), a.parent.to_string()));
+            let context = web_context(&a, review, on_change);
+            if !context.is_empty() {
+                form.push(("context".into(), serde_json::Value::Object(context).to_string()));
             }
         }
-        let v = sw.post("/api/v9/comments", &form)?;
-        let c = v.get("comment").cloned().unwrap_or(v);
-        Ok(parse_comment(&c))
+        // The website's route, not `POST /api/v9/comments`: on this server the API
+        // route refuses ANY file-anchored comment ("You don't have permission for
+        // this operation", even for a path that does not exist), while the
+        // website posts the same reply fine.
+        let v = sw.post_web("/comments/add", &form)?;
+        if v.get("isValid").and_then(|b| b.as_bool()) == Some(false) {
+            return Err(format!("Swarm refused: {}", web_messages(&v)));
+        }
+        match v.get("comment") {
+            Some(c) if c.is_object() => Ok(parse_comment(c)),
+            _ => Err("Swarm did not return the comment it saved.".into()),
+        }
     })
     .await
     .map_err(|e| format!("swarm task failed: {e}"))?
@@ -419,6 +473,32 @@ pub fn comments_notify_immediately() -> bool {
 mod comment_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_reply_carries_the_websites_context() {
+        // Comment 17541, a reply the website posted on review 229358.
+        let file = "//CuriosityP4/Dev/Main/Engine/Plugins/Sloclap/SCCore/Source/SCCore/Private/Validation/SCScreenMessages.cpp";
+        let a = CommentAnchor {
+            file: file.into(),
+            version: 2,
+            left_line: 48,
+            right_line: 91,
+            content: vec!["+}".into()],
+            parent: 17540,
+        };
+        let c = serde_json::Value::Object(web_context(&a, 229358, false));
+        assert_eq!(c["md5"], "5524b15e370e91c43428d890f328f427");
+        assert_eq!(c["name"], "SCScreenMessages.cpp");
+        assert_eq!((c["line"].as_u64(), c["leftLine"].as_u64(), c["rightLine"].as_u64()), (Some(91), Some(48), Some(91)));
+        assert_eq!((c["version"].as_u64(), c["review"].as_u64(), c["comment"].as_u64()), (Some(2), Some(229358), Some(17540)));
+        // A changelist page has no review version.
+        let on_change = serde_json::Value::Object(web_context(&a, 229358, true));
+        assert!(on_change.get("version").is_none() && on_change.get("review").is_none());
+        assert_eq!(
+            web_messages(&json!({"isValid": false, "messages": {"body": {"isEmpty": "Value is required and can't be empty"}}})),
+            "body: Value is required and can't be empty"
+        );
+    }
 
     #[test]
     fn a_line_comment_keeps_its_anchor() {

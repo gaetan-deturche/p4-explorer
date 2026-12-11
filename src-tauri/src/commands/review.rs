@@ -169,25 +169,86 @@ pub(crate) fn swarm_conn(conn: &P4Conn) -> Result<Swarm, String> {
         return Err("No Swarm URL configured on this server (P4.Swarm.URL).".into());
     }
     let ticket = p4::ticket(conn).ok_or("Not logged in to Perforce, so Swarm cannot be reached.")?;
-    let client = reqwest::blocking::Client::builder()
+    let client = swarm_client()?;
+    Ok(Swarm { base, user: conn.user.clone(), ticket, client })
+}
+
+/// One client for every Swarm call: kept-alive connections skip a TLS handshake
+/// per request, and the connect timeout turns a stalled link into a quick retry
+/// (measured: one request in 40 stalled 15.9 s).
+pub(crate) fn swarm_client() -> Result<reqwest::blocking::Client, String> {
+    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let c = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(4))
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .map_err(|e| format!("http client: {e}"))?;
-    Ok(Swarm { base, user: conn.user.clone(), ticket, client })
+    Ok(CLIENT.get_or_init(|| c).clone())
+}
+
+/// Send, retrying what the network dropped: a read up to twice, a write only
+/// when the connection never opened, so it cannot have been applied.
+pub(crate) fn send_retry(
+    req: reqwest::blocking::RequestBuilder,
+    read: bool,
+) -> Result<reqwest::blocking::Response, String> {
+    let mut attempt = 0u64;
+    loop {
+        let this = req.try_clone().ok_or("this request cannot be sent twice")?;
+        match this.send() {
+            Ok(r) => return Ok(r),
+            Err(e) => {
+                attempt += 1;
+                if attempt >= 3 || !(e.is_connect() || (read && (e.is_timeout() || e.is_request()))) {
+                    return Err(format!("Swarm unreachable: {}", error_chain(&e)));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300 * attempt));
+            }
+        }
+    }
+}
+
+/// reqwest's own text is only "error sending request"; the cause is in the chain.
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut s = e.to_string();
+    let mut src = e.source();
+    while let Some(x) = src {
+        s.push_str(": ");
+        s.push_str(&x.to_string());
+        src = x.source();
+    }
+    s
 }
 
 impl Swarm {
     pub fn get(&self, path: &str) -> Result<serde_json::Value, String> {
         self.send(reqwest::Method::GET, path, None)
     }
-    /// Create something (a comment, a state change). Swarm takes form encoding,
-    /// including its bracketed nested fields (`context[content][]`).
-    pub fn post(&self, path: &str, form: &[(String, String)]) -> Result<serde_json::Value, String> {
-        self.send(reqwest::Method::POST, path, Some(form))
-    }
     /// Change part of something, leaving the rest alone.
     pub fn patch(&self, path: &str, form: &[(String, String)]) -> Result<serde_json::Value, String> {
         self.send(reqwest::Method::PATCH, path, Some(form))
+    }
+
+    /// POST to one of Swarm's web routes (what its own pages call; they answer
+    /// JSON to an XHR). Used where this server refuses the API route.
+    pub fn post_web(&self, path: &str, form: &[(String, String)]) -> Result<serde_json::Value, String> {
+        let url = format!("{}{path}", self.base);
+        let req = self
+            .client
+            .post(&url)
+            .basic_auth(&self.user, Some(&self.ticket))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .form(form);
+        let resp = send_retry(req, false)?;
+        let status = resp.status();
+        let body = resp.text().unwrap_or_default();
+        if !status.is_success() {
+            return Err(swarm_error(&body, status.as_u16()));
+        }
+        serde_json::from_str(&body).map_err(|e| format!("Swarm sent something unreadable: {e}"))
     }
 
     fn send(
@@ -197,6 +258,7 @@ impl Swarm {
         form: Option<&[(String, String)]>,
     ) -> Result<serde_json::Value, String> {
         let url = format!("{}{path}", self.base);
+        let read = method == reqwest::Method::GET;
         let mut req = self
             .client
             .request(method, &url)
@@ -204,7 +266,7 @@ impl Swarm {
         if let Some(f) = form {
             req = req.form(f);
         }
-        let resp = req.send().map_err(|e| format!("Swarm unreachable: {e}"))?;
+        let resp = send_retry(req, read)?;
         let status = resp.status();
         let body = resp.text().unwrap_or_default();
         if !status.is_success() {
@@ -448,13 +510,8 @@ pub async fn swarm_set_state(conn: P4Conn, id: u64, state: String) -> Result<Str
             "approved:commit" => vec![("state", "approved"), ("commit", "true")],
             s => vec![("state", s)],
         };
-        let resp = sw
-            .client
-            .patch(&url)
-            .basic_auth(&sw.user, Some(&sw.ticket))
-            .form(&form)
-            .send()
-            .map_err(|e| format!("Swarm unreachable: {e}"))?;
+        let req = sw.client.patch(&url).basic_auth(&sw.user, Some(&sw.ticket)).form(&form);
+        let resp = send_retry(req, false)?;
         let status = resp.status();
         let body = resp.text().unwrap_or_default();
         if !status.is_success() {
@@ -955,6 +1012,45 @@ mod review_tests {
         let msg = swarm_error(body, 400);
         assert!(msg.contains("Command failed"), "{msg}");
         assert!(!msg.contains("context:"), "{msg}");
+    }
+
+    /// A local server that hangs up on the first connection, then answers `{}`.
+    /// Returns its URL and a counter of connections accepted.
+    fn flaky_server() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x", listener.local_addr().unwrap());
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let n = h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                if n == 0 {
+                    continue; // dropped: the connection closes with no answer
+                }
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            }
+        });
+        (url, hits)
+    }
+
+    #[test]
+    fn a_dropped_read_is_retried_and_a_dropped_write_is_not() {
+        let client = swarm_client().unwrap();
+        let (url, hits) = flaky_server();
+        let r = send_retry(client.get(&url), true).expect("the read should succeed on retry");
+        assert!(r.status().is_success());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // The write reached the server before the drop: sending it again could
+        // apply it twice, so the failure is reported instead.
+        let (url, hits) = flaky_server();
+        let err = send_retry(client.post(&url).form(&[("a", "b")]), false).unwrap_err();
+        assert!(err.starts_with("Swarm unreachable: "), "{err}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

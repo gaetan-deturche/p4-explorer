@@ -22,6 +22,7 @@
   import { threadsOf, type Thread } from "$lib/comments";
   import { editor } from "$lib/editor.svelte";
   import { shortcuts } from "$lib/shortcuts.svelte";
+  import { storeGet, storeSet, hydrate } from "$lib/store.svelte";
   import { openDiff } from "$lib/opendiff";
   import {
     p4,
@@ -43,7 +44,19 @@
 
   let conn = $state<P4Conn>(emptyConn());
   let id = $state(0);
-  let detail = $state<ReviewDetail | null>(null);
+  // Detail, comments and file lists live in the store, keyed by server and
+  // review, so the window paints the last-known review while Swarm answers.
+  const rkey = $derived(id ? `${conn.port}|${id}` : "");
+  function fromStore<T>(scope: string, key: string, empty: T): T {
+    const json = key ? storeGet(scope, key) : undefined;
+    if (json === undefined) return empty;
+    try {
+      return JSON.parse(json) as T;
+    } catch {
+      return empty;
+    }
+  }
+  const detail = $derived(fromStore<ReviewDetail | null>("swarm:review", rkey, null));
   let loading = $state(true);
   let error = $state("");
   let notice = $state("");
@@ -78,6 +91,9 @@
       const j = await invoke<{ conn: P4Conn; id: number }>("review_job", { job });
       conn = j.conn;
       id = j.id;
+      hydrate("swarm:review", rkey);
+      hydrate("swarm:reviewcomments", rkey);
+      if (detail) pickB = detail.versions.length; // cached files show at once too
       // openDiff reads the diff-tool choice from this store; without init every
       // diff from here would open in-app whatever the user chose.
       void editor.init();
@@ -93,13 +109,15 @@
     loading = true;
     error = "";
     try {
-      detail = await p4.swarmReviewDetail(conn, id);
+      const key = rkey;
+      const d = await p4.swarmReviewDetail(conn, id);
+      storeSet("swarm:review", key, JSON.stringify(d));
       // Default comparison: the previous version against the latest, which is
       // the question a reviewer coming back to a review actually has.
       // The whole review at its latest version: what a reviewer is being asked
       // to judge. The increment since the previous version is one click away on
       // the versions table.
-      pickB = detail.versions.length;
+      pickB = d.versions.length;
       pickA = 0;
       void loadTransitions();
       void loadComments();
@@ -127,7 +145,6 @@
   // --- versions --------------------------------------------------------------
   let pickA = $state(0); // 1-based version numbers; 0 = nothing yet
   let pickB = $state(0);
-  let files = $state<VersionFile[]>([]);
   let filesLoading = $state(false);
   let filesError = $state("");
 
@@ -151,16 +168,20 @@
   /** The left-hand side of the current comparison. */
   const sideA = $derived(onBase ? (verB ? baseRefOf(verB) : undefined) : verA ? refOf(verA) : undefined);
   const sideB = $derived(verB ? refOf(verB) : undefined);
+  const filesKey = $derived(rkey && sideA && sideB ? `${rkey}|${JSON.stringify(sideA)}|${JSON.stringify(sideB)}` : "");
+  const filesCached = $derived(filesKey ? storeGet("swarm:reviewfiles", filesKey) !== undefined : false);
+  const files = $derived(fromStore<VersionFile[]>("swarm:reviewfiles", filesKey, []));
 
   async function loadFiles() {
     const a = sideA;
     const b = sideB;
-    if (!a || !b) return;
+    const key = filesKey;
+    if (!a || !b || !key) return;
+    hydrate("swarm:reviewfiles", key);
     filesLoading = true;
     filesError = "";
-    files = [];
     try {
-      files = await p4.reviewVersionFiles(conn, a, b);
+      storeSet("swarm:reviewfiles", key, JSON.stringify(await p4.reviewVersionFiles(conn, a, b)));
     } catch (e) {
       filesError = String(e);
     } finally {
@@ -202,7 +223,7 @@
   }
 
   // --- comments --------------------------------------------------------------
-  let comments = $state<Comment[]>([]);
+  const comments = $derived(fromStore<Comment[]>("swarm:reviewcomments", rkey, []));
   let commentsLoading = $state(false);
   let commentsError = $state("");
   let commentsBusy = $state(false);
@@ -235,7 +256,8 @@
     commentsLoading = true;
     commentsError = "";
     try {
-      comments = await p4.swarmComments(conn, id);
+      const key = rkey;
+      storeSet("swarm:reviewcomments", key, JSON.stringify(await p4.swarmComments(conn, id)));
     } catch (e) {
       commentsError = String(e);
     } finally {
@@ -580,7 +602,7 @@
         <div class="lower">
         <div class="filesbox" style="flex: 0 0 {filesW * 100}%">
         <div class="files">
-          {#if filesLoading}
+          {#if filesLoading && !filesCached}
             <div class="pad dim">Comparing…</div>
           {:else if filesError}
             <div class="pad err mono">{filesError}</div>

@@ -107,12 +107,8 @@ pub async fn swarm_reviews_for(conn: P4Conn, changes: Vec<String>) -> Res {
         let Some(ticket) = p4::ticket(&conn) else {
             return Ok(Vec::new()); // not logged in → no badges, not an error
         };
-        let client = match reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-        {
-            Ok(c) => c,
-            Err(_) => return Ok(Vec::new()),
+        let Ok(client) = super::review::swarm_client() else {
+            return Ok(Vec::new());
         };
         let wanted: std::collections::HashSet<&str> = changes.iter().map(String::as_str).collect();
         let mut out: Vec<p4::Record> = Vec::new();
@@ -123,7 +119,7 @@ pub async fn swarm_reviews_for(conn: P4Conn, changes: Vec<String>) -> Res {
             for c in batch {
                 url.push_str(&format!("&change[]={c}"));
             }
-            let Ok(resp) = client.get(&url).basic_auth(&conn.user, Some(&ticket)).send() else {
+            let Ok(resp) = super::review::send_retry(client.get(&url).basic_auth(&conn.user, Some(&ticket)), true) else {
                 continue; // unreachable Swarm → no badges this round
             };
             if !resp.status().is_success() {

@@ -47,7 +47,29 @@ type Hooks = {
 let h: Hooks | null = null;
 let swarmBase = "";
 let version = $state(0); // bumps on every (re)load so views refetch file lists
-let reviews = $state<Record<string, ReviewInfo | null>>({}); // change → Swarm review status
+// change → Swarm review status, persisted per workspace (store scope `p4:reviews`)
+// so the badges paint with the cached list instead of waiting for p4 and Swarm.
+let reviewsMemo: { client: string; json: string | undefined; map: Record<string, ReviewInfo | null> } = {
+  client: "",
+  json: undefined,
+  map: {},
+};
+function currentReviews(): Record<string, ReviewInfo | null> {
+  void version; // reactive even when read before init()
+  if (!h || !h.connected()) return {};
+  const client = h.conn().client;
+  if (!client) return {};
+  const json = storeGet("p4:reviews", client);
+  if (reviewsMemo.client === client && reviewsMemo.json === json) return reviewsMemo.map;
+  let map: Record<string, ReviewInfo | null> = {};
+  try {
+    if (json) map = JSON.parse(json) as Record<string, ReviewInfo | null>;
+  } catch {
+    map = {};
+  }
+  reviewsMemo = { client, json, map };
+  return map;
+}
 // Open-file count per changelist ("default" included). Undefined until the
 // first `p4 opened` lands — an unknown count must not read as "empty", or an
 // action gated on emptiness gets offered on a changelist full of work.
@@ -182,7 +204,25 @@ function reviewInfo(r: P4Record): ReviewInfo {
 
 // Swarm comments of this workspace's pending changelists, from each one's own
 // page and its review, with the newest id the user has seen per topic in Swarm.
-let watched = $state<Record<string, { list: Comment[]; lastSeen: Record<string, number> }>>({});
+// Persisted per workspace (store scope `p4:comments`) like the review badges.
+type Watched = Record<string, { list: Comment[]; lastSeen: Record<string, number> }>;
+let watchedMemo: { client: string; json: string | undefined; map: Watched } = { client: "", json: undefined, map: {} };
+function currentWatched(): Watched {
+  void version; // reactive even when read before init()
+  if (!h || !h.connected()) return {};
+  const client = h.conn().client;
+  if (!client) return {};
+  const json = storeGet("p4:comments", client);
+  if (watchedMemo.client === client && watchedMemo.json === json) return watchedMemo.map;
+  let map: Watched = {};
+  try {
+    if (json) map = JSON.parse(json) as Watched;
+  } catch {
+    map = {};
+  }
+  watchedMemo = { client, json, map };
+  return map;
+}
 // Comments read in Auger (badge clicked), per "port|change": Swarm's own marker
 // only moves when its web page is viewed.
 const SEEN_KEY = "auger:commentsSeen";
@@ -202,7 +242,7 @@ function seenKey(change: string): string {
   return `${h?.conn().port ?? ""}|${change}`;
 }
 function markSeen(change: string) {
-  const top = Math.max(0, ...(watched[change]?.list ?? []).map((c) => c.id));
+  const top = Math.max(0, ...(currentWatched()[change]?.list ?? []).map((c) => c.id));
   seen = { ...seen, [seenKey(change)]: top };
   try {
     localStorage.setItem(SEEN_KEY, JSON.stringify(seen));
@@ -211,7 +251,7 @@ function markSeen(change: string) {
   }
 }
 function unreadOf(change: string): Comment[] {
-  const w = watched[change];
+  const w = currentWatched()[change];
   if (!w) return [];
   const mine = seen[seenKey(change)] ?? 0;
   const me = h?.conn().user ?? "";
@@ -225,14 +265,15 @@ async function loadComments() {
   const conn = h.conn();
   const items = currentPendingRows()
     .map((r) => String(r.change))
-    .filter((c) => c !== "default" && (shelved.has(c) || (reviews[c]?.id ?? 0) > 0))
-    .map((change) => ({ change, review: reviews[change]?.id ?? 0 }));
+    .filter((c) => c !== "default" && (shelved.has(c) || (currentReviews()[c]?.id ?? 0) > 0))
+    .map((change) => ({ change, review: currentReviews()[change]?.id ?? 0 }));
   if (!items.length) return;
   const got = await p4.swarmWatchedComments(conn, items).catch(() => null);
   if (!got || h.conn().client !== conn.client) return;
-  const next: typeof watched = {};
+  const next: Watched = {};
   for (const w of got) next[w.change] = { list: w.comments, lastSeen: w.lastSeen };
-  watched = next;
+  const json = JSON.stringify(next);
+  if (storeGet("p4:comments", conn.client) !== json) storeSet("p4:comments", conn.client, json);
   // What is unread at start-up was announced by the badge, not a toast each launch.
   const quiet = firstPoll;
   firstPoll = false;
@@ -728,7 +769,7 @@ export const pending = {
     return version;
   },
   get reviews() {
-    return reviews;
+    return currentReviews();
   },
   get unshelveReport() {
     return unshelveReport;
@@ -754,13 +795,13 @@ export const pending = {
   /** A changelist's review discussion: open threads, and comments by others the
    *  user has not seen yet. */
   commentsOf(change: string): { threads: number; unread: number } {
-    const list = watched[change]?.list ?? [];
+    const list = currentWatched()[change]?.list ?? [];
     const threads = list.filter((c) => !c.parent && !c.closed && !c.bookkeeping).length;
     return { threads, unread: unreadOf(change).length };
   },
   /** Open threads anchored on one file of a changelist's review. */
   fileThreads(change: string, depotFile: string): number {
-    return (watched[change]?.list ?? []).filter(
+    return (currentWatched()[change]?.list ?? []).filter(
       (c) => !c.parent && !c.closed && !c.bookkeeping && c.file === depotFile,
     ).length;
   },
@@ -769,7 +810,7 @@ export const pending = {
   async openComments(change: string) {
     if (!h) return;
     markSeen(change);
-    const id = reviews[change]?.id ?? 0;
+    const id = currentReviews()[change]?.id ?? 0;
     if (id > 0) await openReviewWindow(h.conn(), id).catch((e) => h!.setError(String(e)));
     else await pending.openReview(change);
   },
@@ -829,7 +870,6 @@ export const pending = {
   /** Drop transient state (on disconnect / workspace switch). rows/loading are
    *  derived from the store, so they follow the client automatically. */
   clear() {
-    reviews = {};
     offlineVer++; // re-run the offline getter (clears it on disconnect/switch)
     offlineScannedAt = null; // the stamp belongs to the previous workspace
     pending.stopOfflineScan();
@@ -951,7 +991,6 @@ export const pending = {
     pending.settleHidden();
     const conn = h.conn();
     if (!h.connected() || !conn.client) {
-      reviews = {};
       unresolved = new Set();
       unchanged = new Set();
       version++; // re-run the derived getters (clears the list on disconnect)
@@ -960,6 +999,8 @@ export const pending = {
     const client = conn.client;
     hydrate("p4:pending", client); // fill the store from localStorage/SQLite (reactive)
     hydrate("p4:casetwins", client);
+    hydrate("p4:reviews", client);
+    hydrate("p4:comments", client);
     twinVer++;
     version++; // paint the cached list now, before the server round-trip
     const r = await p4.pending(conn, 100).catch(() => [] as P4Record[]);
@@ -1157,7 +1198,7 @@ export const pending = {
       .filter((r) => r.change !== "default")
       .map((r) => String(r.change));
     if (!targets.length) {
-      reviews = {};
+      if (storeGet("p4:reviews", conn.client) !== "{}") storeSet("p4:reviews", conn.client, "{}");
       return;
     }
     // ONE request for all of them: Swarm's change[] filter takes a list, and each
@@ -1171,7 +1212,9 @@ export const pending = {
       for (const r of rows) {
         next[String(r.change)] = reviewInfo(r);
       }
-      reviews = next;
+      const json = JSON.stringify(next);
+      // Polled every tick: only an actual change is worth a disk write.
+      if (storeGet("p4:reviews", conn.client) !== json) storeSet("p4:reviews", conn.client, json);
       void loadComments();
     } catch {
       /* unreachable Swarm → leave the badges as they were */
@@ -1556,13 +1599,15 @@ Remove the shelf and submit?`,
     if (!swarmBase) swarmBase = await p4.swarmUrl(h.conn()).catch(() => "");
     if (!swarmBase) return "";
     const base = swarmBase.replace(/\/$/, "");
-    let id = reviews[change]?.id ?? 0;
+    let id = currentReviews()[change]?.id ?? 0;
     if (id <= 0) {
       // The last poll may predate the review: ask now, or a copied link names the changelist.
       const rows = await p4.swarmReviewsFor(h.conn(), [change]).catch(() => []);
       const row = rows.find((r) => String(r.change) === change);
       id = Number(row?.id ?? 0);
-      if (row && id > 0) reviews = { ...reviews, [change]: reviewInfo(row) };
+      const client = h.conn().client;
+      if (row && id > 0 && client)
+        storeSet("p4:reviews", client, JSON.stringify({ ...currentReviews(), [change]: reviewInfo(row) }));
     }
     return id > 0 ? `${base}/reviews/${id}` : `${base}/changes/${change}`;
   },
@@ -2096,8 +2141,9 @@ Remove the shelf and submit?`,
     const conn = h!.conn();
     // A file the review discusses: its threads placed by their code, since the
     // workspace may have moved on from the shelved lines Swarm numbered.
-    const change = Object.keys(watched).find((c) => watched[c].list.some((m) => m.file === file));
-    const id = change ? (reviews[change]?.id ?? 0) : 0;
+    const all = currentWatched();
+    const change = Object.keys(all).find((c) => all[c].list.some((m) => m.file === file));
+    const id = change ? (currentReviews()[change]?.id ?? 0) : 0;
     if (id > 0 && editor.diffTool === "inapp" && !isUnrealAsset(file)) {
       try {
         const target = { review: id, file, leftVersion: 0, leftOf: 0, rightVersion: 0, relocate: true };
@@ -2111,7 +2157,7 @@ Remove the shelf and submit?`,
   },
   async openShelvedDiff(file: string, rev: number, change: string) {
     const conn = h!.conn();
-    const id = reviews[change]?.id ?? 0;
+    const id = currentReviews()[change]?.id ?? 0;
     // Under review and shown in-app: the review's latest version against its
     // base, the same sides, so the window joins the review's comments.
     if (id > 0 && editor.diffTool === "inapp" && !isUnrealAsset(file)) {

@@ -148,14 +148,17 @@
           {#if c.user === me}
             <button class="link" disabled={busy} onclick={() => startEdit(c)}>Edit</button>
           {/if}
-          <button
-            class="link"
-            disabled={busy}
-            onclick={() => void onArchive(c, !c.closed)}
-            title={c.closed ? "Bring this back into the review" : "Archive this thread in Swarm"}
-          >
-            {c.closed ? "Unarchive" : "Archive"}
-          </button>
+          <!-- Swarm archives whole threads: only the first comment offers it. -->
+          {#if c.id === thread.root.id}
+            <button
+              class="link"
+              disabled={busy}
+              onclick={() => void onArchive(c, !c.closed)}
+              title={c.closed ? "Bring this back into the review" : "Archive this thread in Swarm"}
+            >
+              {c.closed ? "Unarchive" : "Archive"}
+            </button>
+          {/if}
           <span class="taskbox">
             <button class="link" disabled={busy} onclick={() => void openTaskMenu(c)}>
               {asking === c.id ? "asking…" : "Task"}

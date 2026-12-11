@@ -217,16 +217,14 @@ pub async fn swarm_shelved_no_review(
         let mut in_review: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let base = swarm_base(&conn);
         if let (false, Some(ticket)) = (base.is_empty(), p4::ticket(&conn)) {
-            if let Ok(client) = reqwest::blocking::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
-                .build()
-            {
+            if let Ok(client) = super::review::swarm_client() {
                 for batch in shelves.chunks(50) {
                     let mut url = format!("{base}/api/v9/reviews?max=200&fields=id,changes,commits");
                     for s in batch {
                         url.push_str(&format!("&change[]={}", s.change));
                     }
-                    let Ok(resp) = client.get(&url).basic_auth(&conn.user, Some(&ticket)).send()
+                    let Ok(resp) =
+                        super::review::send_retry(client.get(&url).basic_auth(&conn.user, Some(&ticket)), true)
                     else {
                         continue; // Swarm unreachable → treat these as unknown
                     };
@@ -484,10 +482,7 @@ pub async fn swarm_reviews(conn: P4Conn, query: ReviewQuery) -> Result<ReviewPag
             url
         };
 
-        let client = match reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
-            .build()
-        {
+        let client = match super::review::swarm_client() {
             Ok(c) => c,
             Err(e) => return Ok(empty(&format!("HTTP client failed: {e}"))),
         };
@@ -594,7 +589,7 @@ pub async fn swarm_reviews(conn: P4Conn, query: ReviewQuery) -> Result<ReviewPag
         let mut last_seen = 0u64;
         while scanned < MAX_SCANNED {
             let url = page_url(after);
-            let resp = match client.get(&url).basic_auth(&conn.user, Some(&ticket)).send() {
+            let resp = match super::review::send_retry(client.get(&url).basic_auth(&conn.user, Some(&ticket)), true) {
                 Ok(r) if r.status().is_success() => r,
                 Ok(r) => {
                     let code = r.status().as_u16();
@@ -603,7 +598,7 @@ pub async fn swarm_reviews(conn: P4Conn, query: ReviewQuery) -> Result<ReviewPag
                         _ => format!("Swarm returned HTTP {code}."),
                     }));
                 }
-                Err(e) => return Ok(empty(&format!("Swarm is unreachable: {e}"))),
+                Err(e) => return Ok(empty(&e)),
             };
             let body: serde_json::Value = match resp.json() {
                 Ok(v) => v,
