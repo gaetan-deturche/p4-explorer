@@ -818,9 +818,9 @@ fn build_diff_window(app: &AppHandle, label: &str, title: &str, url: &str) -> Re
     build_window(app, label, title, url, "diff")
 }
 
-/// A diff-like window at its shared remembered spot (`geometry`: "diff" or
-/// "assetdiff"): their labels are unique, so per-window state could never be
-/// restored.
+/// A diff-like window at its shared remembered spot (`geometry`: "diff", which
+/// asset diffs share, or "merge"): their labels are unique, so per-window state
+/// could never be restored.
 pub(crate) fn build_window(
     app: &AppHandle,
     label: &str,
@@ -871,7 +871,7 @@ pub async fn open_diff_placeholder(app: AppHandle, title: String, kind: Option<S
     let kind = kind.unwrap_or_default();
     let url = format!("diff?pending=1&what={}&title={}", enc(&kind), enc(&title));
     match kind.as_str() {
-        "asset" => build_window(&app, &label, &format!("Asset diff — {title}"), &url, "assetdiff")?,
+        "asset" => build_window(&app, &label, &format!("Asset diff — {title}"), &url, "diff")?,
         "merge" => build_window(&app, &label, &format!("Resolve — {title}"), &url, "merge")?,
         _ => build_diff_window(&app, &label, &format!("Diff — {title}"), &url)?,
     };

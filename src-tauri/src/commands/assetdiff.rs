@@ -65,8 +65,8 @@ fn read_side(path: &str, roots: &[std::path::PathBuf]) -> Side {
 
 /// Where to look for the engine (its Oodle unpacks texture and mesh sources):
 /// the window's workspace, then the files' own folders.
-fn engine_roots(job: &str, paths: &[&str]) -> Vec<std::path::PathBuf> {
-    let root = asset_jobs().lock().ok().and_then(|j| j.get(job).map(|j| j.root.clone())).unwrap_or_default();
+async fn engine_roots(job: &str, paths: &[&str]) -> Vec<std::path::PathBuf> {
+    let root = job_root(job).await;
     let mut roots: Vec<std::path::PathBuf> = paths.iter().filter(|p| !p.is_empty()).map(std::path::PathBuf::from).collect();
     if !root.is_empty() {
         roots.insert(0, std::path::PathBuf::from(root));
@@ -74,10 +74,35 @@ fn engine_roots(job: &str, paths: &[&str]) -> Vec<std::path::PathBuf> {
     roots
 }
 
+/// The workspace root of a window's job, asked of p4 the first time a window
+/// needs it rather than before it opens: `p4 info` took 15 s on a slow server
+/// (measured), and that wait used to come before the window showed anything.
+async fn job_root(job: &str) -> String {
+    let Some(j) = asset_jobs().lock().ok().and_then(|m| m.get(job).cloned()) else {
+        return String::new();
+    };
+    if !j.root.is_empty() {
+        return j.root;
+    }
+    let conn = j.conn.clone();
+    let root = tauri::async_runtime::spawn_blocking(move || crate::p4::run(&conn, &["info"]))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .and_then(|recs| recs.first().and_then(|r| r.get("clientRoot")).and_then(|v| v.as_str()).map(String::from))
+        .unwrap_or_default();
+    if !root.is_empty() {
+        if let Some(e) = asset_jobs().lock().ok().as_mut().and_then(|m| m.get_mut(job)) {
+            e.root = root.clone();
+        }
+    }
+    root
+}
+
 /// Compare two package files on disk.
 #[tauri::command]
 pub async fn asset_diff(left: String, right: String, job: Option<String>) -> Result<AssetDiff, String> {
-    let roots = engine_roots(job.as_deref().unwrap_or(""), &[&left, &right]);
+    let roots = engine_roots(job.as_deref().unwrap_or(""), &[&left, &right]).await;
     tauri::async_runtime::spawn_blocking(move || {
         let (l, r) = std::thread::scope(|s| {
             let l = s.spawn(|| read_side(&left, &roots));
@@ -165,17 +190,11 @@ pub async fn open_asset_diff_window(
     let label = into
         .filter(|l| app.get_webview_window(l).is_some())
         .unwrap_or_else(|| format!("assetdiff-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    let info_conn = conn.clone();
-    let root = tauri::async_runtime::spawn_blocking(move || crate::p4::run(&info_conn, &["info"]))
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .and_then(|recs| recs.first().and_then(|r| r.get("clientRoot")).and_then(|v| v.as_str()).map(String::from))
-        .unwrap_or_default();
+    // No p4 here: the window opens now, and asks for the root when it needs it.
     asset_jobs()
         .lock()
         .map_err(|_| "window registry poisoned")?
-        .insert(label.clone(), AssetJob { conn, name, root });
+        .insert(label.clone(), AssetJob { conn, name, root: String::new() });
     let url = format!(
         "assetdiff?left={}&right={}&ll={}&rl={}&title={}&job={}&live={}",
         enc(&pair.left),
@@ -192,7 +211,7 @@ pub async fn open_asset_diff_window(
         super::diffwin::hand_over(&app, &label, url);
         return Ok(());
     }
-    super::diffwin::build_window(&app, &label, &title, &url, "assetdiff")?;
+    super::diffwin::build_window(&app, &label, &title, &url, "diff")?;
     Ok(())
 }
 
@@ -226,7 +245,7 @@ pub async fn texture_pixels(
     slice: usize,
     max: usize,
 ) -> Result<tauri::ipc::Response, String> {
-    let roots = engine_roots(&job, &[&path]);
+    let roots = engine_roots(&job, &[&path]).await;
     tauri::async_runtime::spawn_blocking(move || {
         use crate::uasset::texture::{decode_view, Pixels};
         let meta = std::fs::metadata(&path).map_err(|e| format!("{path}: {e}"))?;
@@ -285,7 +304,7 @@ fn mesh_side(path: &str, lod: &str, roots: &[std::path::PathBuf]) -> Option<Mesh
 /// on a 4-byte boundary.
 #[tauri::command]
 pub async fn mesh_view(left: String, right: String, job: String, lod: String) -> Result<tauri::ipc::Response, String> {
-    let roots = engine_roots(&job, &[&left, &right]);
+    let roots = engine_roots(&job, &[&left, &right]).await;
     tauri::async_runtime::spawn_blocking(move || tauri::ipc::Response::new(mesh_view_bytes(&left, &right, &lod, &roots)))
         .await
         .map_err(|e| e.to_string())
