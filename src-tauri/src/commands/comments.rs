@@ -251,7 +251,8 @@ pub struct WatchedComments {
 #[tauri::command]
 pub async fn swarm_watched_comments(conn: P4Conn, watched: Vec<Watched>) -> Result<Vec<WatchedComments>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let sw = swarm_conn(&conn)?;
+        let mut sw = swarm_conn(&conn)?;
+        sw.reads = super::review::Req::Poll; // the badge poll
         let mut out = Vec::new();
         for w in watched {
             let mut topics = vec![format!("changes/{}", w.change)];

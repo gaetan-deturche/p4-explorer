@@ -224,7 +224,7 @@ pub async fn swarm_shelved_no_review(
                         url.push_str(&format!("&change[]={}", s.change));
                     }
                     let Ok(resp) =
-                        super::review::send_retry(client.get(&url).basic_auth(&conn.user, Some(&ticket)), true)
+                        super::review::send_retry(client.get(&url).basic_auth(&conn.user, Some(&ticket)), super::review::Req::Read)
                     else {
                         continue; // Swarm unreachable → treat these as unknown
                     };
@@ -589,7 +589,7 @@ pub async fn swarm_reviews(conn: P4Conn, query: ReviewQuery) -> Result<ReviewPag
         let mut last_seen = 0u64;
         while scanned < MAX_SCANNED {
             let url = page_url(after);
-            let resp = match super::review::send_retry(client.get(&url).basic_auth(&conn.user, Some(&ticket)), true) {
+            let resp = match super::review::send_retry(client.get(&url).basic_auth(&conn.user, Some(&ticket)), super::review::Req::Read) {
                 Ok(r) if r.status().is_success() => r,
                 Ok(r) => {
                     let code = r.status().as_u16();

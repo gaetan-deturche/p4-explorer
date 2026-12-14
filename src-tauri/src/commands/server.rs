@@ -119,7 +119,10 @@ pub async fn swarm_reviews_for(conn: P4Conn, changes: Vec<String>) -> Res {
             for c in batch {
                 url.push_str(&format!("&change[]={c}"));
             }
-            let Ok(resp) = super::review::send_retry(client.get(&url).basic_auth(&conn.user, Some(&ticket)), true) else {
+            let Ok(resp) = super::review::send_retry(
+                client.get(&url).basic_auth(&conn.user, Some(&ticket)),
+                super::review::Req::Poll, // the badge poll
+            ) else {
                 continue; // unreachable Swarm → no badges this round
             };
             if !resp.status().is_success() {

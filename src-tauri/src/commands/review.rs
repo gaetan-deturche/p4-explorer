@@ -157,6 +157,8 @@ pub(crate) struct Swarm {
     pub user: String,
     pub ticket: String,
     pub client: reqwest::blocking::Client,
+    /// How this connection's GETs are retried: `Read` unless a poll says so.
+    pub reads: Req,
 }
 
 /// Base URL, credentials and a client, or the reason there are none. Unlike the
@@ -170,7 +172,7 @@ pub(crate) fn swarm_conn(conn: &P4Conn) -> Result<Swarm, String> {
     }
     let ticket = p4::ticket(conn).ok_or("Not logged in to Perforce, so Swarm cannot be reached.")?;
     let client = swarm_client()?;
-    Ok(Swarm { base, user: conn.user.clone(), ticket, client })
+    Ok(Swarm { base, user: conn.user.clone(), ticket, client, reads: Req::Read })
 }
 
 /// One client for every Swarm call: kept-alive connections skip a TLS handshake
@@ -190,12 +192,24 @@ pub(crate) fn swarm_client() -> Result<reqwest::blocking::Client, String> {
     Ok(CLIENT.get_or_init(|| c).clone())
 }
 
-/// Send, retrying what the network dropped: a read up to twice, a write only
-/// when the connection never opened, so it cannot have been applied. A timeout
-/// is not retried: it means Swarm is slow, and asking again repeats the work.
+/// What a request is, which decides what a failure may be retried on.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Req {
+    /// Changes something: resent only when the connection never opened, so it
+    /// cannot have been applied.
+    Write,
+    /// Polled in the background: a timeout waits for the next poll rather than
+    /// asking a slow Swarm for the same work again.
+    Poll,
+    /// Asked for by the user: a timeout is retried once, since Swarm keeps the
+    /// slow answer (the same read took 45 s, then 78 ms; measured).
+    Read,
+}
+
+/// Send, retrying what the network dropped (up to 3 attempts) by `Req`'s rules.
 pub(crate) fn send_retry(
     req: reqwest::blocking::RequestBuilder,
-    read: bool,
+    kind: Req,
 ) -> Result<reqwest::blocking::Response, String> {
     // Shown in the Commands view like a p4 command; the ticket travels in a
     // header, never in the URL.
@@ -208,6 +222,7 @@ pub(crate) fn send_retry(
         })
         .unwrap_or_else(|| "swarm request".into());
     let mut attempt = 0u64;
+    let mut timeouts = 0;
     loop {
         let this = req.try_clone().ok_or("this request cannot be sent twice")?;
         let id = crate::p4::log_line_begin(&line);
@@ -224,7 +239,21 @@ pub(crate) fn send_retry(
             Err(e) => {
                 crate::p4::log_line_end(id, &line, ms, false, &error_chain(&e));
                 attempt += 1;
-                if attempt >= 3 || e.is_timeout() || !(e.is_connect() || (read && e.is_request())) {
+                if e.is_timeout() {
+                    timeouts += 1;
+                }
+                let retry = match kind {
+                    Req::Write => e.is_connect(),
+                    Req::Poll => !e.is_timeout() && (e.is_connect() || e.is_request()),
+                    Req::Read => {
+                        if e.is_timeout() {
+                            timeouts == 1
+                        } else {
+                            e.is_connect() || e.is_request()
+                        }
+                    }
+                };
+                if attempt >= 3 || !retry {
                     return Err(format!("Swarm unreachable: {}", error_chain(&e)));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(300 * attempt));
@@ -264,7 +293,7 @@ impl Swarm {
             .basic_auth(&self.user, Some(&self.ticket))
             .header("X-Requested-With", "XMLHttpRequest")
             .form(form);
-        let resp = send_retry(req, false)?;
+        let resp = send_retry(req, Req::Write)?;
         let status = resp.status();
         let body = resp.text().unwrap_or_default();
         if !status.is_success() {
@@ -280,7 +309,7 @@ impl Swarm {
         form: Option<&[(String, String)]>,
     ) -> Result<serde_json::Value, String> {
         let url = format!("{}{path}", self.base);
-        let read = method == reqwest::Method::GET;
+        let kind = if method == reqwest::Method::GET { self.reads } else { Req::Write };
         let mut req = self
             .client
             .request(method, &url)
@@ -288,7 +317,7 @@ impl Swarm {
         if let Some(f) = form {
             req = req.form(f);
         }
-        let resp = send_retry(req, read)?;
+        let resp = send_retry(req, kind)?;
         let status = resp.status();
         let body = resp.text().unwrap_or_default();
         if !status.is_success() {
@@ -533,7 +562,7 @@ pub async fn swarm_set_state(conn: P4Conn, id: u64, state: String) -> Result<Str
             s => vec![("state", s)],
         };
         let req = sw.client.patch(&url).basic_auth(&sw.user, Some(&sw.ticket)).form(&form);
-        let resp = send_retry(req, false)?;
+        let resp = send_retry(req, Req::Write)?;
         let status = resp.status();
         let body = resp.text().unwrap_or_default();
         if !status.is_success() {
@@ -1063,16 +1092,58 @@ mod review_tests {
     fn a_dropped_read_is_retried_and_a_dropped_write_is_not() {
         let client = swarm_client().unwrap();
         let (url, hits) = flaky_server();
-        let r = send_retry(client.get(&url), true).expect("the read should succeed on retry");
+        let r = send_retry(client.get(&url), Req::Read).expect("the read should succeed on retry");
         assert!(r.status().is_success());
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         // The write reached the server before the drop: sending it again could
         // apply it twice, so the failure is reported instead.
         let (url, hits) = flaky_server();
-        let err = send_retry(client.post(&url).form(&[("a", "b")]), false).unwrap_err();
+        let err = send_retry(client.post(&url).form(&[("a", "b")]), Req::Write).unwrap_err();
         assert!(err.starts_with("Swarm unreachable: "), "{err}");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A local server that answers `{}` after `first_delay` on its first
+    /// connection and at once on the others, each connection on its own thread.
+    fn slow_server(first_delay: std::time::Duration) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x", listener.local_addr().unwrap());
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let n = h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    if n == 0 {
+                        std::thread::sleep(first_delay);
+                    }
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                });
+            }
+        });
+        (url, hits)
+    }
+
+    #[test]
+    fn only_a_user_read_is_retried_after_a_timeout() {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let slow = std::time::Duration::from_secs(2);
+        let (url, hits) = slow_server(slow);
+        assert!(send_retry(client.get(&url), Req::Read).is_ok());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        for kind in [Req::Poll, Req::Write] {
+            let (url, hits) = slow_server(slow);
+            assert!(send_retry(client.get(&url), kind).is_err(), "{kind:?}");
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "{kind:?}");
+        }
     }
 
     #[test]
