@@ -174,8 +174,9 @@ pub(crate) fn swarm_conn(conn: &P4Conn) -> Result<Swarm, String> {
 }
 
 /// One client for every Swarm call: kept-alive connections skip a TLS handshake
-/// per request, and the connect timeout turns a stalled link into a quick retry
-/// (measured: one request in 40 stalled 15.9 s).
+/// per request, and a connection that does not open fails fast and is retried.
+/// The answer itself may legitimately be slow: Swarm took 45 s for a comments
+/// read that took 78 ms a moment later (measured), so the overall timeout is long.
 pub(crate) fn swarm_client() -> Result<reqwest::blocking::Client, String> {
     static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
     if let Some(c) = CLIENT.get() {
@@ -183,26 +184,47 @@ pub(crate) fn swarm_client() -> Result<reqwest::blocking::Client, String> {
     }
     let c = reqwest::blocking::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(4))
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|e| format!("http client: {e}"))?;
     Ok(CLIENT.get_or_init(|| c).clone())
 }
 
 /// Send, retrying what the network dropped: a read up to twice, a write only
-/// when the connection never opened, so it cannot have been applied.
+/// when the connection never opened, so it cannot have been applied. A timeout
+/// is not retried: it means Swarm is slow, and asking again repeats the work.
 pub(crate) fn send_retry(
     req: reqwest::blocking::RequestBuilder,
     read: bool,
 ) -> Result<reqwest::blocking::Response, String> {
+    // Shown in the Commands view like a p4 command; the ticket travels in a
+    // header, never in the URL.
+    let line = req
+        .try_clone()
+        .and_then(|r| r.build().ok())
+        .map(|r| {
+            let u = r.url();
+            format!("swarm {} {}{}", r.method(), u.path(), u.query().map(|q| format!("?{q}")).unwrap_or_default())
+        })
+        .unwrap_or_else(|| "swarm request".into());
     let mut attempt = 0u64;
     loop {
         let this = req.try_clone().ok_or("this request cannot be sent twice")?;
-        match this.send() {
-            Ok(r) => return Ok(r),
+        let id = crate::p4::log_line_begin(&line);
+        let started = std::time::Instant::now();
+        let sent = this.send();
+        let ms = started.elapsed().as_millis();
+        match sent {
+            Ok(r) => {
+                let status = r.status();
+                let err = if status.is_success() { String::new() } else { format!("HTTP {}", status.as_u16()) };
+                crate::p4::log_line_end(id, &line, ms, status.is_success(), &err);
+                return Ok(r);
+            }
             Err(e) => {
+                crate::p4::log_line_end(id, &line, ms, false, &error_chain(&e));
                 attempt += 1;
-                if attempt >= 3 || !(e.is_connect() || (read && (e.is_timeout() || e.is_request()))) {
+                if attempt >= 3 || e.is_timeout() || !(e.is_connect() || (read && e.is_request())) {
                     return Err(format!("Swarm unreachable: {}", error_chain(&e)));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(300 * attempt));

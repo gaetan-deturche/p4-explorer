@@ -164,11 +164,15 @@ static NEXT_CMD_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// The app spawns p4 commands immediately — there is no queue — so "in flight"
 /// means "a p4 process is running right now".
 pub fn log_command_begin(args: &[&str]) -> u64 {
+    log_line_begin(&format!("p4 {}", args.join(" ")))
+}
+
+/// Same as `log_command_begin`, for a request that is not a p4 command (Swarm).
+pub fn log_line_begin(line: &str) -> u64 {
     let id = NEXT_CMD_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let line = format!("p4 {}", args.join(" "));
     // The file gets a start line too: a command that never finishes leaves
     // nothing else behind, which is exactly the case the log is for.
-    log_begin_to_file(&line);
+    log_begin_to_file(line);
     if let Some(app) = APP.get() {
         let _ = app.emit("p4-command-begin", serde_json::json!({ "id": id, "line": line }));
     }
@@ -176,10 +180,13 @@ pub fn log_command_begin(args: &[&str]) -> u64 {
 }
 
 pub fn log_command_err(id: u64, args: &[&str], ms: u128, ok: bool, err: &str) {
-    let line = format!("p4 {}", args.join(" "));
+    log_line_end(id, &format!("p4 {}", args.join(" ")), ms, ok, err)
+}
+
+pub fn log_line_end(id: u64, line: &str, ms: u128, ok: bool, err: &str) {
     let err: String = err.trim().chars().take(500).collect();
     // The file gets everything, whether or not a window is listening.
-    log_to_file(&line, ms, ok, &err);
+    log_to_file(line, ms, ok, &err);
     if let Some(app) = APP.get() {
         let _ = app.emit(
             "p4-command",

@@ -260,15 +260,23 @@ function unreadOf(change: string): Comment[] {
   );
 }
 
+// One badge request of each kind at a time: Swarm can take 45 s to answer
+// (measured), longer than the 20 s poll.
+let commentsInFlight = false;
+let reviewsInFlight = false;
+
 async function loadComments() {
-  if (!h) return;
+  if (!h || commentsInFlight) return;
   const conn = h.conn();
   const items = currentPendingRows()
     .map((r) => String(r.change))
     .filter((c) => c !== "default" && (shelved.has(c) || (currentReviews()[c]?.id ?? 0) > 0))
     .map((change) => ({ change, review: currentReviews()[change]?.id ?? 0 }));
   if (!items.length) return;
-  const got = await p4.swarmWatchedComments(conn, items).catch(() => null);
+  commentsInFlight = true;
+  const got = await p4.swarmWatchedComments(conn, items)
+    .catch(() => null)
+    .finally(() => (commentsInFlight = false));
   if (!got || h.conn().client !== conn.client) return;
   const next: Watched = {};
   for (const w of got) next[w.change] = { list: w.comments, lastSeen: w.lastSeen };
@@ -1192,7 +1200,7 @@ export const pending = {
    *  linked by change, so we can't pre-filter on a description marker). Builds a
    *  fresh map so statuses for removed changelists are pruned. */
   async loadReviews() {
-    if (!h || !h.connected() || !h.conn().client) return;
+    if (!h || !h.connected() || !h.conn().client || reviewsInFlight) return;
     const conn = h.conn();
     const targets = currentPendingRows()
       .filter((r) => r.change !== "default")
@@ -1205,8 +1213,9 @@ export const pending = {
     // returned review names the changelists it covers. It used to be a request
     // per changelist, which is why polling this was not affordable — and so the
     // badges only moved on a manual refresh.
+    reviewsInFlight = true;
     try {
-      const rows = await p4.swarmReviewsFor(conn, targets);
+      const rows = await p4.swarmReviewsFor(conn, targets).finally(() => (reviewsInFlight = false));
       if (h.conn().client !== conn.client) return; // switched workspace mid-flight
       const next: Record<string, ReviewInfo | null> = {};
       for (const r of rows) {
