@@ -691,11 +691,17 @@ pub async fn p4_diff_shelved(
     rev: i64,
     change: String,
 ) -> Result<String, String> {
-    let a = format!("{depot_file}#{rev}");
-    let b = format!("{depot_file}@={change}");
-    tauri::async_runtime::spawn_blocking(move || p4::run_raw(&conn, &["diff2", "-u", &a, &b]))
-        .await
-        .map_err(|e| format!("diff task failed: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        // A shelved move: its base is the file it was moved from.
+        let a = match super::diffwin::shelved_moved_from(&conn, &change, &depot_file) {
+            Some((from, r)) => format!("{from}#{r}"),
+            None => format!("{depot_file}#{rev}"),
+        };
+        let b = format!("{depot_file}@={change}");
+        p4::run_raw(&conn, &["diff2", "-u", &a, &b])
+    })
+    .await
+    .map_err(|e| format!("diff task failed: {e}"))?
 }
 
 /// Open a shelved file's diff (base revision vs shelved) in the external tool.
@@ -727,14 +733,18 @@ pub async fn open_diff_shelved(
 /// Empty string when the file was added (rev 1 — no prior revision).
 #[tauri::command]
 pub async fn p4_diff2(conn: P4Conn, depot_file: String, rev: i64) -> Result<String, String> {
-    if rev <= 1 {
-        return Ok(String::new());
-    }
-    let a = format!("{depot_file}#{}", rev - 1);
-    let b = format!("{depot_file}#{rev}");
-    tauri::async_runtime::spawn_blocking(move || p4::run_raw(&conn, &["diff2", "-u", &a, &b]))
-        .await
-        .map_err(|e| format!("diff task failed: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        // A moved file diffs against the revision it was moved from.
+        let a = match super::diffwin::submitted_moved_from(&conn, &depot_file, rev) {
+            Some((from, r)) => format!("{from}#{r}"),
+            None if rev > 1 => format!("{depot_file}#{}", rev - 1),
+            None => return Ok(String::new()),
+        };
+        let b = format!("{depot_file}#{rev}");
+        p4::run_raw(&conn, &["diff2", "-u", &a, &b])
+    })
+    .await
+    .map_err(|e| format!("diff task failed: {e}"))?
 }
 
 /// Open the file's diff (this revision vs the previous) in the external diff

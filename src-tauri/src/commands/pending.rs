@@ -202,7 +202,7 @@ fn unchanged_paths(recs: &[p4::Record]) -> Vec<String> {
 /// Shelved files of a pending changelist (`describe -S -s`), one row per file.
 #[tauri::command]
 pub async fn p4_describe_shelved(conn: P4Conn, change: String) -> Res {
-    let recs = run(conn, v(&["describe", "-S", "-s", &change])).await?;
+    let recs = run(conn.clone(), v(&["describe", "-S", "-s", &change])).await?;
     let mut out = Vec::new();
     for rec in &recs {
         let rows = p4::explode_indexed(rec, "depotFile");
@@ -210,6 +210,29 @@ pub async fn p4_describe_shelved(conn: P4Conn, change: String) -> Res {
             out.push(rec.clone());
         } else {
             out.extend(rows);
+        }
+    }
+    // A move is a move/add and a move/delete: name each one's other half
+    // (`movedFile`), which describe leaves out, so a list can show one rename.
+    let moves: Vec<String> = out
+        .iter()
+        .filter(|r| r.get("action").and_then(|a| a.as_str()).is_some_and(|a| a.starts_with("move/")))
+        .filter_map(|r| r.get("depotFile").and_then(|f| f.as_str()).map(String::from))
+        .collect();
+    if !moves.is_empty() {
+        let mut args = v(&["fstat", "-Rs", "-e", &change, "-T", "depotFile,movedFile"]);
+        args.extend(moves);
+        if let Ok(stats) = run(conn, args).await {
+            let partner: std::collections::HashMap<String, serde_json::Value> = stats
+                .iter()
+                .filter_map(|s| Some((s.get("depotFile")?.as_str()?.to_string(), s.get("movedFile")?.clone())))
+                .collect();
+            for r in out.iter_mut() {
+                let file = r.get("depotFile").and_then(|f| f.as_str()).unwrap_or("").to_string();
+                if let Some(m) = partner.get(&file) {
+                    r.insert("movedFile".into(), m.clone());
+                }
+            }
         }
     }
     Ok(out)

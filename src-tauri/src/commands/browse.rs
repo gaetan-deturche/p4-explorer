@@ -664,7 +664,7 @@ pub async fn p4_changes_exact(conn: P4Conn, spec: String, max: u32) -> Res {
 /// Full description of a changelist, exploded to one row per affected file.
 #[tauri::command]
 pub async fn p4_describe(conn: P4Conn, change: String) -> Res {
-    let recs = run(conn, v(&["describe", "-s", &change])).await?;
+    let recs = run(conn.clone(), v(&["describe", "-s", &change])).await?;
     let mut out = Vec::new();
     for rec in &recs {
         let rows = p4::explode_indexed(rec, "depotFile");
@@ -674,7 +674,41 @@ pub async fn p4_describe(conn: P4Conn, change: String) -> Res {
             out.extend(rows);
         }
     }
+    // Name each half of a move's other half (`movedFile`), from the filelog of
+    // exactly these revisions: describe leaves it out.
+    let moves: Vec<String> = out
+        .iter()
+        .filter(|r| r.get("action").and_then(|a| a.as_str()).is_some_and(|a| a.starts_with("move/")))
+        .filter_map(|r| Some(format!("{}#{}", r.get("depotFile")?.as_str()?, r.get("rev")?.as_str()?)))
+        .collect();
+    if !moves.is_empty() {
+        let mut args = v(&["filelog", "-m", "1"]);
+        args.extend(moves);
+        if let Ok(logs) = run(conn, args).await {
+            let partner: std::collections::HashMap<String, String> = logs
+                .iter()
+                .filter_map(|l| Some((l.get("depotFile")?.as_str()?.to_string(), moved_partner(l)?)))
+                .collect();
+            for r in out.iter_mut() {
+                let file = r.get("depotFile").and_then(|f| f.as_str()).unwrap_or("").to_string();
+                if let Some(m) = partner.get(&file) {
+                    r.insert("movedFile".into(), m.clone().into());
+                }
+            }
+        }
+    }
     Ok(out)
+}
+
+/// The other half of a move, from one revision's filelog record: where a
+/// move/add came from, or where a move/delete went.
+fn moved_partner(log: &p4::Record) -> Option<String> {
+    let f = |k: String| log.get(&k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    (0..)
+        .map(|i| (f(format!("how0,{i}")), f(format!("file0,{i}"))))
+        .take_while(|(how, _)| !how.is_empty())
+        .find(|(how, file)| (how == "moved from" || how == "moved into") && !file.is_empty())
+        .map(|(_, file)| file)
 }
 
 /// Revision history of a single file, one row per revision (newest first).

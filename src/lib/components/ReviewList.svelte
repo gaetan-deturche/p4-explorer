@@ -91,6 +91,14 @@
     submitted: boolean;
   };
   let exp = $state<Record<number, Expanded>>({});
+
+  /** A move is a move/add plus a move/delete: list it once, on the new path. */
+  function shownFiles(files: P4Record[]): P4Record[] {
+    const origins = new Set(
+      files.filter((f) => f.action === "move/add" && f.movedFile).map((f) => String(f.movedFile)),
+    );
+    return files.filter((f) => !(f.action === "move/delete" && origins.has(String(f.depotFile))));
+  }
   // Per-file inline diff, keyed by "<review id>|<depotFile>".
   let fdiff = $state<Record<string, { open: boolean; loading: boolean; text: string }>>({});
 
@@ -447,19 +455,23 @@
                   : " (it may have been deleted)"}.
               </div>
             {:else}
+              {@const files = shownFiles(s.files)}
               <!-- The depot comes from the files themselves: Swarm's list
                    endpoint doesn't say which stream a review is on. -->
               <div class="finfo dim">
                 {s.submitted ? "submitted" : "shelved in"} @{s.change} · {depotOf(s.files[0].depotFile)} ·
-                {s.files.length} file{s.files.length === 1 ? "" : "s"}
+                {files.length} file{files.length === 1 ? "" : "s"}
               </div>
-              {#each s.files as f (f.depotFile)}
+              {#each files as f (f.depotFile)}
                 {@const fd = fdiff[`${r.id}|${f.depotFile}`]}
                 {@const sp = splitPath(f.depotFile)}
+                {@const from = f.action === "move/add" && f.movedFile ? splitPath(String(f.movedFile)) : null}
                 <!-- svelte-ignore a11y_no_static_element_interactions a11y_click_events_have_key_events -->
                 <div
                   class="frow mono"
-                  title={"Double-click to open the diff window\n" + f.depotFile}
+                  title={"Double-click to open the diff window\n" +
+                    f.depotFile +
+                    (from ? `\nmoved from ${f.movedFile}` : "")}
                   ondblclick={() =>
                     onOpenDiff(f.depotFile, Number(f.rev ?? 0), String(s.change), s.submitted)}
                   oncontextmenu={(e) => {
@@ -480,9 +492,15 @@
                   >
                     {fd?.open ? "▾" : "▸"}
                   </button>
-                  <span class="act act-{f.action}">{f.action ?? ""}</span>
+                  {#if from}
+                    <span class="act act-move">{from.name === sp.name ? "move" : "rename"}</span>
+                  {:else}
+                    <span class="act act-{f.action}">{f.action ?? ""}</span>
+                  {/if}
                   <span class="fpath"
-                    ><span class="pfile">{sp.name}</span><span class="pdir dim">{sp.dir}</span></span
+                    ><span class="pfile">{sp.name}</span>{#if from}<span class="pfrom dim"
+                        >← {from.name === sp.name ? from.dir : from.name}</span
+                      >{/if}<span class="pdir dim">{sp.dir}</span></span
                   >
                   <span class="ftype dim" title={describeFileType(String(f.type ?? ""))}>{f.type ?? ""}</span>
                 </div>
@@ -771,6 +789,13 @@
   }
   .act-edit {
     color: var(--accent);
+  }
+  .act-move {
+    color: var(--accent);
+  }
+  .fpath .pfrom {
+    flex: none;
+    white-space: nowrap;
   }
   .fpath {
     display: flex;

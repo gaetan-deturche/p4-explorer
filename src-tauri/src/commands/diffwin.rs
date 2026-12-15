@@ -119,6 +119,25 @@ mod tag_tests {
         assert_eq!(moved_from("edit", "", ""), None);
         assert_eq!(moved_from("move/add", "", ""), None);
     }
+
+    #[test]
+    fn a_submitted_move_names_its_origin_in_the_filelog() {
+        // As `filelog -m 1 new.h#1` answered for change 228613.
+        let rec = |pairs: &[(&str, &str)]| -> p4::Record {
+            pairs.iter().map(|(k, v)| (k.to_string(), serde_json::Value::from(*v))).collect()
+        };
+        let moved = rec(&[
+            ("depotFile", "//d/new.h"),
+            ("action0", "move/add"),
+            ("how0,0", "moved from"),
+            ("file0,0", "//d/Codex/old.h"),
+            ("srev0,0", "#none"),
+            ("erev0,0", "#2"),
+        ]);
+        assert_eq!(moved_from_filelog(&moved), Some(("//d/Codex/old.h".into(), "2".into())));
+        assert_eq!(moved_from_filelog(&rec(&[("action0", "edit")])), None);
+        assert_eq!(moved_from_filelog(&rec(&[("action0", "move/add")])), None);
+    }
 }
 
 /// A revision vs its predecessor (history/changelist details). Rev 1 (added)
@@ -127,9 +146,31 @@ mod tag_tests {
 pub async fn diff_pair_rev(conn: P4Conn, depot_file: String, rev: i64) -> Result<DiffPair, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let name = base_name(&depot_file).to_string();
-        let prev = if rev > 1 { format!("{depot_file}#{}", rev - 1) } else { String::new() };
-        let left = print_side(&conn, &prev, &side_tag(&name, &if rev > 1 { (rev - 1).to_string() } else { String::new() }))?;
+        // A moved file's base is the revision it was moved from.
+        let moved = submitted_moved_from(&conn, &depot_file, rev);
+        let prev = match &moved {
+            Some((from, r)) => format!("{from}#{r}"),
+            None if rev > 1 => format!("{depot_file}#{}", rev - 1),
+            None => String::new(),
+        };
+        let prev_tag = match &moved {
+            Some((_, r)) => r.clone(),
+            None if rev > 1 => (rev - 1).to_string(),
+            None => String::new(),
+        };
+        let left = print_side(&conn, &prev, &side_tag(&name, &prev_tag))?;
         let right = print_side(&conn, &format!("{depot_file}#{rev}"), &side_tag(&name, &rev.to_string()))?;
+        if let Some((from, r)) = &moved {
+            return Ok(DiffPair {
+                left,
+                right,
+                left_label: format!("{}#{r} (moved from {from})", base_name(from)),
+                right_label: format!("{name}#{rev}"),
+                title: format!("{name}  #{rev} (moved)"),
+                right_editable: false,
+                unresolved_note: String::new(),
+            });
+        }
         Ok(DiffPair {
             left,
             right,
@@ -178,11 +219,40 @@ pub(crate) fn moved_from(action: &str, moved_file: &str, moved_rev: &str) -> Opt
 
 /// Where a shelved `move/add` came from: `fstat -Rs -e` reports the shelf's
 /// `movedFile` and `movedRev` (measured on a shelved move in change 218841).
+///
+/// `movedRev` is the origin's HEAD, not the revision the move was shelved
+/// against: once the move was submitted elsewhere it named the origin's own
+/// move/delete (#3 on shelf 228565, base #2). The origin's row in the same shelf
+/// carries the real one as `workRev`.
 pub(crate) fn shelved_moved_from(conn: &P4Conn, change: &str, depot_file: &str) -> Option<(String, String)> {
     let recs = p4::run(conn, &["fstat", "-Rs", "-e", change, "-T", "action,movedFile,movedRev", depot_file]).ok()?;
     let r = recs.first()?;
     let f = |k: &str| r.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-    moved_from(&f("action"), &f("movedFile"), &f("movedRev"))
+    let (from, head) = moved_from(&f("action"), &f("movedFile"), &f("movedRev"))?;
+    let work = p4::run(conn, &["fstat", "-Rs", "-e", change, "-T", "workRev", &from])
+        .ok()
+        .and_then(|recs| recs.first().and_then(|r| r.get("workRev")).and_then(|v| v.as_str()).map(String::from))
+        .filter(|w| !w.is_empty());
+    Some((from, work.unwrap_or(head)))
+}
+
+/// Where a submitted `move/add` revision came from, per its filelog
+/// (`how=moved from`, `file`, `erev=#2`); None for any other revision.
+pub(crate) fn submitted_moved_from(conn: &P4Conn, depot_file: &str, rev: i64) -> Option<(String, String)> {
+    let recs = p4::run(conn, &["filelog", "-m", "1", &format!("{depot_file}#{rev}")]).ok()?;
+    moved_from_filelog(recs.first()?)
+}
+
+fn moved_from_filelog(r: &p4::Record) -> Option<(String, String)> {
+    let f = |k: &str| r.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if f("action0") != "move/add" {
+        return None;
+    }
+    (0..)
+        .map(|i| (f(&format!("how0,{i}")), f(&format!("file0,{i}")), f(&format!("erev0,{i}"))))
+        .take_while(|(how, _, _)| !how.is_empty())
+        .find(|(how, file, rev)| how == "moved from" && !file.is_empty() && rev.starts_with('#'))
+        .map(|(_, file, rev)| (file, rev.trim_start_matches('#').to_string()))
 }
 
 /// A shelved file vs its base revision.
