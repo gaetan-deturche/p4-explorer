@@ -670,13 +670,15 @@ export function openAssetDiffWindow(
   name: string,
   /** A waiting window from `openDiffPlaceholder` to load it into. */
   into: string | null = null,
+  /** The depot file both sides are revisions of, for the revision pickers. */
+  file: string | null = null,
 ): Promise<void> {
-  return invoke<void>("open_asset_diff_window", { pair, conn, name, into });
+  return invoke<void>("open_asset_diff_window", { pair, conn, name, into, file });
 }
 
-/** The connection and asset name an asset diff window was opened with. */
-export function assetDiffJob(job: string): Promise<{ conn: P4Conn; name: string }> {
-  return invoke<{ conn: P4Conn; name: string }>("asset_diff_job", { job });
+/** The connection, asset name and depot file an asset diff window was opened with. */
+export function assetDiffJob(job: string): Promise<{ conn: P4Conn; name: string; file: string }> {
+  return invoke<{ conn: P4Conn; name: string; file: string }>("asset_diff_job", { job });
 }
 
 /** The connection and comment target a diff window was opened with. Rejects for
@@ -1006,6 +1008,8 @@ export const p4 = {
     g<DiffPair>("diff_pair_local_shelf", { conn, depotFile, change }),
   /** Any two file revisions by spec, e.g. across the paths of a revision graph. */
   diffPairSpecs: (conn: P4Conn, left: string, right: string) => g<DiffPair>("diff_pair_specs", { conn, left, right }),
+  /** One revision printed to a temp file; its path. */
+  printRevision: (conn: P4Conn, spec: string) => g<string>("print_revision", { conn, spec }),
   openDiffSpecs: (conn: P4Conn, left: string, right: string) => g<void>("open_diff_specs", { conn, left, right }),
   revisionGraph: (conn: P4Conn, depotFile: string, includeInto: boolean) =>
     g<RevGraph>("revision_graph", { conn, depotFile, includeInto }),

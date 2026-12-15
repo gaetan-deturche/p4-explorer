@@ -217,6 +217,7 @@ pub fn run() {
             commands::open_unreal_diff,
             commands::asset_diff,
             commands::asset_diff_job,
+            commands::print_revision,
             commands::open_asset_diff_window,
             commands::texture_pixels,
             commands::texture_layout,

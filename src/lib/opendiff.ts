@@ -80,7 +80,7 @@ export async function openInApp(
     () => diffPair(conn, src),
     (pair, into) =>
       asset
-        ? openAssetDiffWindow(pair, conn, unrealAssetName(src.file), into)
+        ? openAssetDiffWindow(pair, conn, unrealAssetName(src.file), into, src.file)
         : openDiffWindow(pair, conn, comments, into),
   );
 }

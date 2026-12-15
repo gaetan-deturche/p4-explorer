@@ -23,8 +23,10 @@
     /** Draw what did not change faintly, so changes stand out. */
     dim: boolean;
     onselect: (id: string) => void;
+    /** Share of the width next to the other side's pane. */
+    grow?: number;
   }
-  let { side, title, view = $bindable(), selected, dim, onselect }: Props = $props();
+  let { side, title, view = $bindable(), selected, dim, onselect, grow = 1 }: Props = $props();
 
   const geoms = $derived(new Map((side?.nodes ?? []).map((n) => [n.id, geom(n)] as [string, Geom])));
   const comments = $derived((side?.nodes ?? []).filter((n) => n.shape === "comment"));
@@ -96,7 +98,7 @@
   }
 </script>
 
-<div class="pane">
+<div class="pane" style:flex-grow={grow}>
   <div class="title">{title}</div>
   {#if !side}
     <div class="empty dim">Not in this revision.</div>

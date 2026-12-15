@@ -5,6 +5,7 @@
   //! Every UDIM tile (or all of them as a mosaic), source mip, slice and layer
   //! can be shown; the two sides are matched by tile coordinates.
   import { onDestroy } from "svelte";
+  import { dragSplit } from "$lib/split";
 
   export interface TexBlock {
     x: number;
@@ -27,8 +28,10 @@
     load: (side: 0 | 1, block: number, layer: number, mip: number, slice: number, max: number) => Promise<ImageData | null>;
     leftLabel: string;
     rightLabel: string;
+    /** The left side's share of the width, side by side. */
+    split?: number;
   }
-  let { layouts, load, leftLabel, rightLabel }: Props = $props();
+  let { layouts, load, leftLabel, rightLabel, split = $bindable(0.5) }: Props = $props();
 
   const MOSAIC_CELL = 512;
   const udim = (b: { x: number; y: number }) => 1001 + b.x + 10 * b.y;
@@ -147,7 +150,8 @@
 
   const single = $derived(!both || mode !== "side");
   /** The pane size one image is shown in. */
-  const paneW = $derived(single ? areaW : areaW / 2);
+  const paneW = $derived(single ? areaW : areaW * Math.min(split, 1 - split));
+  let areaEl = $state<HTMLDivElement | null>(null);
 
   /** One channel as grey, or RGB with alpha dropped (alpha has its own view). */
   function filtered(src: ImageData, ch: Channel): ImageData {
@@ -386,9 +390,9 @@
     <button onclick={fit} title="Show the whole texture">Fit</button>
     <button onclick={actual} title="One texel per screen pixel">1:1</button>
   </div>
-  <div class="area" bind:clientWidth={areaW} bind:clientHeight={areaH}>
-    {#snippet pane(title: string, img: ImageData | null, extra = "")}
-      <div class="pane">
+  <div class="area" bind:this={areaEl} bind:clientWidth={areaW} bind:clientHeight={areaH}>
+    {#snippet pane(title: string, img: ImageData | null, extra = "", grow = 1)}
+      <div class="pane" style:flex-grow={grow}>
         <div class="title">{title}{extra}</div>
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div class="stage" onpointerdown={down} onpointermove={move} onpointerup={up} onwheel={wheel}>
@@ -403,8 +407,10 @@
     {#if !both}
       {@render pane(left ? leftLabel : rightLabel, leftShown ?? rightShown)}
     {:else if mode === "side"}
-      {@render pane(leftLabel, leftShown)}
-      {@render pane(rightLabel, rightShown)}
+      {@render pane(leftLabel, leftShown, "", split)}
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div class="vsplit" onpointerdown={(e) => areaEl && dragSplit(e, areaEl, (r) => (split = r))} title="Drag to resize"></div>
+      {@render pane(rightLabel, rightShown, "", 1 - split)}
     {:else if mode === "diff"}
       {@render pane(`${leftLabel} − ${rightLabel}`, diffShown, ` (×${gain})`)}
     {:else if mode === "flicker"}
@@ -475,6 +481,15 @@
     display: flex;
     flex-direction: column;
     border-left: 1px solid var(--border);
+  }
+  .vsplit {
+    flex: none;
+    width: 5px;
+    cursor: col-resize;
+    background: var(--border);
+  }
+  .vsplit:hover {
+    background: #5a96e6;
   }
   .title {
     flex: none;

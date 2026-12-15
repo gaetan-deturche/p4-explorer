@@ -115,6 +115,7 @@ export const P4_COMMANDS: P4Cmd[] = [
   { key: "revision_graph", label: "filelog", read: true },
   { key: "open_revgraph_window", label: "filelog", read: true },
   { key: "diff_pair_specs", label: "diff", read: true },
+  { key: "print_revision", label: "print (a revision to compare)", read: true },
   { key: "open_diff_specs", label: "diff", read: true },
   { key: "diff_pair_local_shelf", label: "diff", read: true },
   { key: "open_diff_local_shelf", label: "diff", read: true },

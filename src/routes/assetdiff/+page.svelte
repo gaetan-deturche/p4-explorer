@@ -13,7 +13,8 @@
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
-  import { p4, assetDiffJob, setClipboard, type AssetDiff } from "$lib/p4";
+  import { p4, assetDiffJob, setClipboard, type AssetDiff, type P4Conn, type P4Record } from "$lib/p4";
+  import { dragSplit } from "$lib/split";
   import { cacheGet, cacheSet } from "$lib/store.svelte";
   import { bounds, geom, type GNode } from "$lib/assetgraph";
   import AssetGraph from "$lib/components/AssetGraph.svelte";
@@ -23,14 +24,32 @@
   import { invoke } from "@tauri-apps/api/core";
 
   const params = new URLSearchParams(window.location.search);
-  const leftPath = params.get("left") ?? "";
-  const rightPath = params.get("right") ?? "";
-  const leftLabel = params.get("ll") ?? "left";
-  const rightLabel = params.get("rl") ?? "right";
-  const title = params.get("title") ?? "";
   const job = params.get("job") ?? "";
+  /** The two sides as the window was opened with them. */
+  const opened = {
+    left: { path: params.get("left") ?? "", label: params.get("ll") ?? "left" },
+    right: { path: params.get("right") ?? "", label: params.get("rl") ?? "right" },
+    title: params.get("title") ?? "",
+    live: params.get("live") === "1",
+  };
+  let leftPath = $state(opened.left.path);
+  let rightPath = $state(opened.right.path);
+  let leftLabel = $state(opened.left.label);
+  let rightLabel = $state(opened.right.label);
+  let title = $state(opened.title);
   /** The right side is the workspace file, which something else can rewrite. */
-  const live = params.get("live") === "1";
+  let live = $state(opened.live);
+
+  /** The left side's share of the width, in every side-by-side view. */
+  let split = $state(0.5);
+  let splitSaved = 0;
+  $effect(() => {
+    const v = split;
+    window.clearTimeout(splitSaved);
+    splitSaved = window.setTimeout(() => cacheSet("nav", "assetdiff-split", String(v)), 300);
+  });
+  let garea = $state<HTMLDivElement | null>(null);
+  let headEl = $state<HTMLDivElement | null>(null);
 
   const RH = 22; // row height
   /** An added or removed branch this small opens by itself. */
@@ -71,8 +90,8 @@
   const showAnim = $derived(!!anim && (topMode === "anim" || !graph));
   /** The side a graph exists on when only one revision has it, else null. */
   const graphOnly = $derived(graph && !graph.left ? "right" : graph && !graph.right ? "left" : null);
-  /** Width of one graph pane: the whole area when only one side is drawn. */
-  const paneW = $derived(graphOnly ? areaW : areaW / 2);
+  /** Width of the narrower graph pane: the whole area when only one side is drawn. */
+  const paneW = $derived(graphOnly ? areaW : areaW * Math.min(split, 1 - split));
 
   function pickGraph(name: string) {
     graphName = name;
@@ -243,6 +262,9 @@
     onlyChanges = ((await cacheGet("nav", "assetdiff-changes")) ?? "1") === "1";
     const h = Number(await cacheGet("nav", "assetdiff-graphh"));
     if (h > 0) graphH = Math.min(h, window.innerHeight - 160);
+    const sp = Number(await cacheGet("nav", "assetdiff-split"));
+    if (sp > 0 && sp < 1) split = sp;
+    void loadRevisions();
     try {
       await load();
     } catch (e) {
@@ -250,9 +272,22 @@
     } finally {
       loading = false;
     }
-    if (!live) return;
+    if (live) await setWatch(true);
+  });
+
+  /** Watch the workspace file while it is the right side. */
+  async function setWatch(on: boolean) {
+    const label = getCurrentWindow().label;
+    if (!on) {
+      stopWatching?.();
+      stopWatching = null;
+      changedOnDisk = false;
+      await p4.unwatchFile(label).catch(() => {});
+      return;
+    }
+    if (stopWatching) return;
     diskDigest = await p4.fileDigest(rightPath).catch(() => "");
-    void p4.watchFile(getCurrentWindow().label, rightPath).catch(() => {});
+    void p4.watchFile(label, rightPath).catch(() => {});
     stopWatching = await listen("file-on-disk-changed", () => {
       void p4
         .fileDigest(rightPath)
@@ -261,7 +296,122 @@
         })
         .catch(() => {});
     });
-  });
+  }
+
+  // --- revision pickers: compare any two revisions of the file in this window ---
+  /** One revision the pickers offer; `key` is its spec. */
+  type Rev = { key: string; label: string; text: string; deleted: boolean };
+  /** "" = the side as the window opened it; WS = the workspace file. */
+  const WS = "workspace";
+  let conn: P4Conn | null = null;
+  let depotFile = "";
+  let revs = $state<Rev[]>([]);
+  /** The workspace file, when the file is synced and on disk. */
+  let workspaceFile = $state("");
+  let leftKey = $state("");
+  let rightKey = $state("");
+  let picking = $state(false);
+  /** The picker entry each side opened on; "" when it is none of them (a shelf). */
+  let openedKey = $state({ left: "", right: "" });
+  /** Newest first: the workspace file, then every revision that has content. */
+  const sequence = $derived([...(workspaceFile ? [WS] : []), ...revs.filter((r) => !r.deleted).map((r) => r.key)]);
+
+  const baseName = (p: string) => p.split("/").pop() ?? p;
+  const field = (r: P4Record, k: string) => String(r[k] ?? "");
+
+  async function loadRevisions() {
+    try {
+      const j = await assetDiffJob(job);
+      if (!j.file) return;
+      conn = j.conn;
+      depotFile = j.file;
+      const [log, st] = await Promise.all([
+        p4.filelog(j.conn, j.file, 200, true).catch(() => [] as P4Record[]),
+        p4.fstat(j.conn, j.file).catch(() => [] as P4Record[]),
+      ]);
+      const have = st[0] ? field(st[0], "haveRev") : "";
+      const clientFile = st[0] ? field(st[0], "clientFile") : "";
+      const head = st[0] ? field(st[0], "depotFile") : "";
+      revs = log
+        .filter((r) => field(r, "rev"))
+        .map((r) => {
+          const file = field(r, "depotFile") || depotFile;
+          const rev = field(r, "rev");
+          const time = Number(field(r, "time"));
+          const date = time ? new Date(time * 1000).toLocaleDateString() : "";
+          const desc = field(r, "desc").split("\n")[0].trim();
+          const other = file !== depotFile ? `${baseName(file)} ` : "";
+          const mark = file === head && rev === have ? " (have)" : "";
+          return {
+            key: `${file}#${rev}`,
+            label: `${baseName(file)}#${rev}`,
+            text: `${other}#${rev}${mark} · ${field(r, "change")} · ${field(r, "user")} · ${date} · ${desc.length > 60 ? desc.slice(0, 60) + "…" : desc}`,
+            deleted: field(r, "action").includes("delete"),
+          };
+        });
+      if (clientFile && (await p4.fileDigest(clientFile).then(() => true, () => false))) workspaceFile = clientFile;
+      openedKey = { left: keyOf(opened.left.label), right: keyOf(opened.right.label) };
+      leftKey = openedKey.left;
+      rightKey = openedKey.right;
+    } catch {
+      revs = [];
+    }
+  }
+
+  /** The picker entry a side's label names, or "" (shown as opened). */
+  function keyOf(label: string): string {
+    if (/\(workspace\)$/.test(label)) return workspaceFile ? WS : "";
+    const m = /^(.*?)#(\d+)/.exec(label);
+    if (!m) return "";
+    const [, who, rev] = m;
+    return revs.find((r) => r.key.endsWith(`#${rev}`) && (r.key === `${who}#${rev}` || r.label === `${baseName(who)}#${rev}`))?.key ?? "";
+  }
+
+  /** A side's file and label for a picker entry. */
+  async function sideFor(side: "left" | "right", key: string): Promise<{ path: string; label: string }> {
+    if (key === "") return opened[side];
+    if (key === WS) return { path: workspaceFile, label: `${baseName(depotFile)} (workspace)` };
+    return { path: await p4.printRevision(conn!, key), label: revs.find((r) => r.key === key)?.label ?? key };
+  }
+
+  /** Compare another pair of revisions in this window. */
+  async function setPair(lk: string, rk: string) {
+    if (picking || !conn) return;
+    picking = true;
+    try {
+      const [l, r] = await Promise.all([
+        lk === leftKey ? { path: leftPath, label: leftLabel } : sideFor("left", lk),
+        rk === rightKey ? { path: rightPath, label: rightLabel } : sideFor("right", rk),
+      ]);
+      const wasLive = live;
+      leftPath = l.path;
+      leftLabel = l.label;
+      rightPath = r.path;
+      rightLabel = r.label;
+      leftKey = lk;
+      rightKey = rk;
+      live = rk === WS || (rk === "" && opened.live);
+      title = lk === "" && rk === "" ? opened.title : `${baseName(depotFile)}  ${l.label} → ${r.label}`;
+      await getCurrentWindow().setTitle(`Asset diff — ${title}`).catch(() => {});
+      if (wasLive) await setWatch(false);
+      await reloadPair();
+      if (live) await setWatch(true);
+    } catch (e) {
+      setNotice(String(e), 8000);
+    } finally {
+      picking = false;
+    }
+  }
+
+  /** Step the pair one revision back (older) or forward (newer) in history. */
+  function step(dir: 1 | -1) {
+    const li = sequence.indexOf(leftKey);
+    const ri = sequence.indexOf(rightKey);
+    if (dir === 1 && li >= 0 && li + 1 < sequence.length) void setPair(sequence[li + 1], leftKey);
+    if (dir === -1 && ri > 0) void setPair(rightKey, sequence[ri - 1]);
+  }
+  const canOlder = $derived(sequence.indexOf(leftKey) >= 0 && sequence.indexOf(leftKey) + 1 < sequence.length);
+  const canNewer = $derived(sequence.indexOf(rightKey) > 0);
 
   // --- the workspace file rewritten while the window is open (a save in the editor) ---
   let changedOnDisk = $state(false);
@@ -282,19 +432,24 @@
     reloading = true;
     try {
       const now = await p4.fileDigest(rightPath).catch(() => "");
-      await load();
+      await reloadPair();
       diskDigest = now;
       changedOnDisk = false;
-      toggled = new Map();
-      selected = -1;
-      selectedNode = "";
-      changeAt = -1;
-      generation++;
     } catch (e) {
       setNotice(String(e), 8000);
     } finally {
       reloading = false;
     }
+  }
+
+  /** Read both sides again and start the views over on them. */
+  async function reloadPair() {
+    await load();
+    toggled = new Map();
+    selected = -1;
+    selectedNode = "";
+    changeAt = -1;
+    generation++;
   }
 
   const rows = $derived(data?.rows ?? []);
@@ -493,6 +648,15 @@
       >
     {/if}
     <span class="grow"></span>
+    {#if sequence.length > 1}
+      <button onclick={() => step(1)} disabled={picking || !canOlder} title="Compare the previous pair of revisions"
+        >◀ Older</button
+      >
+      <button onclick={() => step(-1)} disabled={picking || !canNewer} title="Compare the next pair of revisions"
+        >Newer ▶</button
+      >
+      {#if picking}<span class="dim">reading…</span>{/if}
+    {/if}
     <input class="filter" placeholder="Filter properties…" bind:value={filter} spellcheck="false" />
     <label class="opt"
       ><input type="checkbox" checked={onlyChanges} onchange={(e) => setOnlyChanges(e.currentTarget.checked)} />Changes
@@ -582,7 +746,7 @@
             onselect={(track) => void revealRow(rowAt(["Animations", anim.name, track]))}
           />
         {:else if graphOpen && graph}
-          <div class="garea" bind:clientWidth={areaW} bind:clientHeight={areaH}>
+          <div class="garea" bind:this={garea} bind:clientWidth={areaW} bind:clientHeight={areaH}>
             {#if graphOnly !== "right"}
               <AssetGraph
                 side={graph.left}
@@ -591,10 +755,16 @@
                 selected={selectedNode}
                 dim={dimSame}
                 onselect={(id) => void selectNode(id)}
+                grow={graphOnly ? 1 : split}
               />
+            {/if}
+            {#if !graphOnly}
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <div class="vsplit" onpointerdown={(e) => garea && dragSplit(e, garea, (r) => (split = r))} title="Drag to resize"></div>
             {/if}
             {#if graphOnly !== "left"}
               <AssetGraph
+                grow={graphOnly ? 1 : 1 - split}
                 side={graph.right}
                 title={rightLabel}
                 bind:view
@@ -616,32 +786,75 @@
         {#if texLoading}
           <div class="pad dim">Reading the texture's source layout…</div>
         {:else if texLayouts[0] || texLayouts[1]}
-          {#key generation}<TextureView layouts={texLayouts} load={texView} {leftLabel} {rightLabel} />{/key}
+          {#key generation}<TextureView layouts={texLayouts} load={texView} {leftLabel} {rightLabel} bind:split />{/key}
         {/if}
       </div>
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div class="split" onpointerdown={splitDown} title="Drag to resize"></div>
     {:else if isMesh}
       <div class="gsec" style="height:{graphH}px">
-        {#key generation}<MeshView load={meshView} {leftLabel} {rightLabel} />{/key}
+        {#key generation}<MeshView load={meshView} {leftLabel} {rightLabel} bind:split />{/key}
       </div>
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div class="split" onpointerdown={splitDown} title="Drag to resize"></div>
     {/if}
-    <div class="head" class:single={only}>
+    {#snippet picker(side: "left" | "right", key: string, label: string)}
+      {#if sequence.length}
+        <select
+          class="rev"
+          value={key}
+          disabled={picking}
+          title="Compare another revision on this side"
+          onchange={(e) =>
+            void (side === "left" ? setPair(e.currentTarget.value, rightKey) : setPair(leftKey, e.currentTarget.value))}
+        >
+          {#if openedKey[side] === ""}<option value="">{opened[side].label}</option>{/if}
+          {#if workspaceFile}<option value={WS}>Workspace file</option>{/if}
+          {#each revs as r (r.key)}
+            <option value={r.key} disabled={r.deleted}>{r.text}{r.deleted ? " (deleted)" : ""}</option>
+          {/each}
+        </select>
+      {:else}{label}{/if}
+    {/snippet}
+    <div class="head" class:single={only} bind:this={headEl} style="--l:{split}fr;--r:{1 - split}fr">
       <span>Property</span>
       {#if only !== "right"}
         <span class="side">
-          {#if data?.leftThumb}<img src={data.leftThumb} alt="" />{/if}{leftLabel}
+          {#if data?.leftThumb}<img src={data.leftThumb} alt="" />{/if}{@render picker("left", leftKey, leftLabel)}
         </span>
       {/if}
       {#if only !== "left"}
         <span class="side">
-          {#if data?.rightThumb}<img src={data.rightThumb} alt="" />{/if}{rightLabel}
+          {#if !only}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <i
+              class="colsplit"
+              onpointerdown={(e) => {
+                const l = headEl?.children[1] as HTMLElement | undefined;
+                const r = headEl?.children[2] as HTMLElement | undefined;
+                if (!l || !r) return;
+                // The ratio is of the two value columns only.
+                const box = { getBoundingClientRect: () => {
+                  const a = l.getBoundingClientRect();
+                  const b = r.getBoundingClientRect();
+                  return new DOMRect(a.left, a.top, b.right - a.left, a.height);
+                } } as HTMLElement;
+                dragSplit(e, box, (v) => (split = v));
+              }}
+              title="Drag to resize"
+            ></i>
+          {/if}
+          {#if data?.rightThumb}<img src={data.rightThumb} alt="" />{/if}{@render picker("right", rightKey, rightLabel)}
         </span>
       {/if}
     </div>
-    <div class="scroll" bind:this={scrollEl} bind:clientHeight={viewH} onscroll={() => (scrollTop = scrollEl?.scrollTop ?? 0)}>
+    <div
+      class="scroll"
+      bind:this={scrollEl}
+      bind:clientHeight={viewH}
+      onscroll={() => (scrollTop = scrollEl?.scrollTop ?? 0)}
+      style="--l:{split}fr;--r:{1 - split}fr"
+    >
       {#if !visible.length}
         <div class="pad dim">
           {filter ? "Nothing matches the filter." : onlyChanges ? "The two revisions hold the same data." : "Empty."}
@@ -760,7 +973,7 @@
   .head,
   .row {
     display: grid;
-    grid-template-columns: minmax(220px, 34%) 1fr 1fr;
+    grid-template-columns: minmax(220px, 34%) var(--l, 1fr) var(--r, 1fr);
   }
   .head.single,
   .row.single {
@@ -780,6 +993,27 @@
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
+  }
+  .head .side {
+    position: relative;
+  }
+  .colsplit {
+    position: absolute;
+    left: -3px;
+    top: 0;
+    bottom: 0;
+    width: 6px;
+    cursor: col-resize;
+    z-index: 1;
+  }
+  .colsplit:hover {
+    background: #5a96e6;
+  }
+  .rev {
+    min-width: 0;
+    max-width: 100%;
+    font-size: 12px;
+    font-weight: 600;
   }
   .head img {
     height: 48px;
@@ -875,6 +1109,15 @@
     flex: 1;
     min-height: 0;
     display: flex;
+  }
+  .vsplit {
+    flex: none;
+    width: 5px;
+    cursor: col-resize;
+    background: var(--border);
+  }
+  .vsplit:hover {
+    background: #5a96e6;
   }
   .gsec {
     flex: none;

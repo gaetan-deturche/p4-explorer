@@ -158,6 +158,9 @@ pub struct AssetJob {
     pub conn: P4Conn,
     pub name: String,
     pub root: String,
+    /// The depot file the two sides are revisions of, for picking other ones;
+    /// empty when the window was not opened from one.
+    pub file: String,
 }
 
 fn asset_jobs() -> &'static std::sync::Mutex<std::collections::HashMap<String, AssetJob>> {
@@ -185,6 +188,7 @@ pub async fn open_asset_diff_window(
     conn: P4Conn,
     name: String,
     into: Option<String>,
+    file: Option<String>,
 ) -> Result<(), String> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let label = into
@@ -194,7 +198,7 @@ pub async fn open_asset_diff_window(
     asset_jobs()
         .lock()
         .map_err(|_| "window registry poisoned")?
-        .insert(label.clone(), AssetJob { conn, name, root: String::new() });
+        .insert(label.clone(), AssetJob { conn, name, root: String::new(), file: file.unwrap_or_default() });
     let url = format!(
         "assetdiff?left={}&right={}&ll={}&rl={}&title={}&job={}&live={}",
         enc(&pair.left),
@@ -213,6 +217,22 @@ pub async fn open_asset_diff_window(
     }
     super::diffwin::build_window(&app, &label, &title, &url, "diff")?;
     Ok(())
+}
+
+/// One revision of a file printed to a temp file for the asset diff's revision
+/// pickers; an empty `spec` gives an empty file (no revision on that side).
+#[tauri::command]
+pub async fn print_revision(conn: P4Conn, spec: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let name = spec.rsplit('/').next().unwrap_or(&spec);
+        let tag = match name.split_once('#') {
+            Some((n, rev)) => super::diffwin::side_tag(n, rev),
+            None => super::diffwin::side_tag(name, ""),
+        };
+        super::diffwin::print_side(&conn, &spec, &tag)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// A texture's source layout (UDIM blocks, layers, mips, slices), or None for

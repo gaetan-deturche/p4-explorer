@@ -6,6 +6,7 @@
   import { onDestroy, onMount } from "svelte";
   import * as THREE from "three";
   import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+  import { dragSplit } from "$lib/split";
 
   interface MeshSection {
     name: string;
@@ -44,8 +45,10 @@
     load: (lod: string) => Promise<ArrayBuffer>;
     leftLabel: string;
     rightLabel: string;
+    /** The left side's share of the width, side by side. */
+    split?: number;
   }
-  let { load, leftLabel, rightLabel }: Props = $props();
+  let { load, leftLabel, rightLabel, split = $bindable(0.5) }: Props = $props();
 
   type Mode = "side" | "overlay";
   type Colors = "changes" | "sections";
@@ -271,7 +274,7 @@
       renderer!.render(scene, camera);
     };
     if (mode === "side" && both) {
-      const half = Math.floor(w / 2);
+      const half = Math.floor(w * split);
       show([true, false], [wire, false]);
       pass(0, half);
       show([false, true], [false, wire]);
@@ -343,6 +346,7 @@
   $effect(() => {
     void mode;
     void wire;
+    void split;
     requestRender();
   });
 
@@ -412,8 +416,14 @@
     {#if header}
       {#if mode === "side" && both}
         <div class="title" style="left:0">{leftLabel} <span class="dim">{counts(header.left)}</span></div>
-        <div class="title" style="left:50%">{rightLabel} <span class="dim">{counts(header.right)}</span></div>
-        <div class="divider"></div>
+        <div class="title" style:left="{split * 100}%">{rightLabel} <span class="dim">{counts(header.right)}</span></div>
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div
+          class="divider"
+          style:left="{split * 100}%"
+          onpointerdown={(e) => host && dragSplit(e, host, (r) => (split = r))}
+          title="Drag to resize"
+        ></div>
       {:else if both}
         <div class="title" style="left:0">{leftLabel} → {rightLabel}</div>
       {:else}
@@ -526,10 +536,13 @@
     position: absolute;
     top: 0;
     bottom: 0;
-    left: 50%;
-    width: 1px;
+    width: 5px;
+    margin-left: -2px;
     background: var(--border);
-    pointer-events: none;
+    cursor: col-resize;
+  }
+  .divider:hover {
+    background: #5a96e6;
   }
   .note {
     position: absolute;
