@@ -352,6 +352,7 @@ let offlineVer = $state(0);
 let offlineScanning = $state(false);
 let offlineScannedAt = $state<number | null>(null); // last completed scan (freshness stamp)
 let offlineTimer: number | null = null;
+let offlineDue = 0; // when the armed timer fires
 let offlineStopped = true;
 /** When the last interactive write finished — the scan keeps clear of it. */
 let lastWriteAt = 0;
@@ -471,13 +472,20 @@ function saveShelvedCache(client: string, change: string, recs: P4Record[]): voi
 // Self-scheduling loop: the next scan is armed only after the current one
 // finishes, so a long (~30s) scan never overlaps or piles up behind a timer.
 async function runOfflineLoop() {
+  offlineTimer = null; // fired: while it runs, nothing is armed
   if (offlineStopped) return;
   const ran = await pending.scanOffline();
   if (offlineStopped) return;
 
   // If the scan was skipped (another scan held the lock, a write just happened,
   // or one is in flight), retry soon instead of waiting the full interval.
-  const delay = ran ? (offlineFocused ? OFFLINE_MS_FOCUS : OFFLINE_MS_BG) : 5_000;
+  armOfflineScan(ran ? (offlineFocused ? OFFLINE_MS_FOCUS : OFFLINE_MS_BG) : 5_000);
+}
+/** The only way the loop is armed, so there is never more than one: a second
+ *  timer started a second loop that ran passes back to back. */
+function armOfflineScan(delay: number) {
+  if (offlineTimer !== null) clearTimeout(offlineTimer);
+  offlineDue = Date.now() + delay;
   offlineTimer = window.setTimeout(runOfflineLoop, delay);
 }
 
@@ -971,7 +979,7 @@ export const pending = {
     offlineStopped = false;
     // Not immediately: the cached list is already on screen (hydrate above), and
     // the app's first seconds belong to whatever the user opened it to do.
-    offlineTimer = window.setTimeout(runOfflineLoop, OFFLINE_MS_FIRST);
+    armOfflineScan(OFFLINE_MS_FIRST);
   },
   stopOfflineScan() {
     offlineStopped = true;
@@ -983,9 +991,12 @@ export const pending = {
   setFocused(v: boolean) {
     if (v === offlineFocused) return;
     offlineFocused = v;
+    // Only a waiting loop is pulled in (a running pass schedules its own next),
+    // and no sooner than the focused interval after the last pass.
     if (!offlineStopped && v && offlineTimer !== null) {
-      clearTimeout(offlineTimer);
-      offlineTimer = window.setTimeout(runOfflineLoop, 2000);
+      const age = offlineScannedAt === null ? Infinity : Date.now() - offlineScannedAt;
+      const delay = Math.max(2000, OFFLINE_MS_FOCUS - age);
+      if (Date.now() + delay < offlineDue) armOfflineScan(delay);
     }
   },
 
