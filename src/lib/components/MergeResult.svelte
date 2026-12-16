@@ -6,7 +6,7 @@
   //! keys and IME work: composition happens in a real text control positioned at
   //! the caret, and we take the finished text from it. Nothing the browser does to
   //! that textarea can touch the document.
-  import { onMount, tick, type Snippet } from "svelte";
+  import { onMount, tick, untrack, type Snippet } from "svelte";
   import { selectionsOf, type Caret, type DocState, type MergeAction } from "$lib/mergedoc";
   import { shortcuts } from "$lib/shortcuts.svelte";
   import { renderLine } from "$lib/invisibles";
@@ -103,6 +103,18 @@
       return { top, prefix: line.slice(0, c.col), focus: n === docState.focus };
     });
   });
+  /** The carets blink while the input sink has the focus (app and pane focused). */
+  let sinkFocused = $state(false);
+  /** Whether the app's window is the active one. */
+  let appFocused = $state(document.hasFocus());
+  /** Bumped when a caret moves, so the blink restarts visible and a moving caret stays solid. */
+  let blinkEpoch = $state(0);
+  $effect(() => {
+    void caretsAt;
+    void caretLefts;
+    untrack(() => blinkEpoch++);
+  });
+
   /** The focus caret: what scrolling and the input sink follow. */
   const caretAt = $derived(caretsAt[docState.focus] ?? caretsAt.find((c) => c) ?? null);
 
@@ -518,9 +530,12 @@
     >{/each}
 {/snippet}
 
+<svelte:window onfocus={() => (appFocused = true)} onblur={() => (appFocused = false)} />
+
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
   class="pane"
+  class:blink={sinkFocused && appFocused}
   bind:this={pane}
   style="height:{total}px; --lh:{lineHeight}px"
   role="textbox"
@@ -592,15 +607,17 @@
     <div class="sel" style="top:{b.top}px; left:{b.left}px; width:{b.width}px"></div>
   {/each}
 
-  {#each caretsAt as c, n (n)}
-    {#if c}
-      <div
-        class="caret"
-        class:extra={!c.focus}
-        style="top:{c.top}px; left:{caretLefts[n] ?? 0}px"
-      ></div>
-    {/if}
-  {/each}
+  {#key blinkEpoch}
+    {#each caretsAt as c, n (n)}
+      {#if c}
+        <div
+          class="caret"
+          class:extra={!c.focus}
+          style="top:{c.top}px; left:{caretLefts[n] ?? 0}px"
+        ></div>
+      {/if}
+    {/each}
+  {/key}
 
   <!-- The input sink: invisible, but a real text control at the caret, so dead
        keys and IME candidate windows behave normally. -->
@@ -612,6 +629,8 @@
     autocapitalize="off"
     autocomplete="off"
     oninput={onInput}
+    onfocus={() => (sinkFocused = true)}
+    onblur={() => (sinkFocused = false)}
     onkeydown={onKey}
     onpaste={onPaste}
     oncompositionstart={() => (composing = true)}
@@ -805,13 +824,21 @@
   .caret.extra {
     opacity: 0.75;
   }
-  /* Solid, never blinking: a blinking caret is hard to follow while it moves. */
+  /* Solid while unfocused or moving (each move restarts the blink visible). */
   .caret {
     position: absolute;
     width: 2px;
     height: var(--lh);
     background: var(--accent, #d98d3a);
     pointer-events: none;
+  }
+  .blink .caret {
+    animation: caret-blink 1.06s step-end infinite;
+  }
+  @keyframes caret-blink {
+    50% {
+      visibility: hidden;
+    }
   }
   /* Invisible, but present and focusable: composition needs a real control. */
   .sink {
