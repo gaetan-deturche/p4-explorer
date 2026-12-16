@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { onMount, untrack } from "svelte";
 
   let {
     port,
@@ -19,8 +19,9 @@
   let pw = $state("");
   let userEl: HTMLInputElement | undefined = $state();
   let pwEl: HTMLInputElement | undefined = $state();
-  // Focus the password if the user is already known, else the user field.
-  $effect(() => (u ? pwEl : userEl)?.focus());
+  // Focus the password if the user is already known, else the user field. Once,
+  // on open: as an effect it re-ran on each keystroke and jumped to the password.
+  onMount(() => (u ? pwEl : userEl)?.focus());
 
   const ready = $derived(!!u.trim() && !!pw);
   function submit() {
