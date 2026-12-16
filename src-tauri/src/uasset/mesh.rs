@@ -61,6 +61,8 @@ const RELEASE_MESH_DESCRIPTION_NEW_FORMAT: i32 = 31;
 const DEPRECATED_HIGH_RES_SOURCE_MESH: i32 = 49;
 const MESH_DESCRIPTION_BULK_DATA_GUID_IS_HASH: i32 = 8;
 const MESH_DESCRIPTION_FOR_SKELETAL_MESH: i32 = 133;
+/// FName attribute arrays saved as unique names plus indices from here on.
+const DYNAMIC_MESH_ATTRIBUTES_TRIANGLE_LABELS: i32 = 257;
 // EUnrealEngineObjectUE4Version
 const VER_UE4_STATIC_MESH_STORE_NAV_COLLISION: i32 = 216;
 const VER_UE4_DEPRECATED_STATIC_MESH_THUMBNAIL_PROPERTIES_REMOVED: i32 = 242;
@@ -390,6 +392,8 @@ struct Parser<'a> {
     ar: Reader<'a>,
     /// FTransform arrays saved before MeshDescriptionForSkeletalMesh went through BulkSerialize.
     bulk_transforms: bool,
+    /// FName arrays as a table of unique names and per-element indices.
+    name_table: bool,
     legacy: Option<Legacy>,
 }
 
@@ -437,6 +441,7 @@ impl<'a> Parser<'a> {
                 Values::Raw(self.ar.bytes(n * BULK_SIZES[ty as usize])?)
             }
             0..=5 => Values::Raw(self.bulk(BULK_SIZES[ty as usize])?),
+            TYPE_FNAME if self.name_table => Values::Names(self.name_table()?),
             TYPE_FNAME => {
                 let n = self.count("name")?;
                 Values::Names(self.names(n)?)
@@ -454,6 +459,38 @@ impl<'a> Parser<'a> {
             }
             _ => return archive_err(format!("unknown mesh attribute type {ty}")),
         })
+    }
+
+    /// An FName array as MeshAttributeArray.h writes it since
+    /// DynamicMeshAttributesTriangleLabels: count, unique names, then (unless one
+    /// name or all distinct) an index size and each element's index.
+    fn name_table(&mut self) -> Res<Vec<String>> {
+        let n = self.count("name")?;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let unique = self.count("unique name")?;
+        let names = self.names(unique)?;
+        if unique == 1 {
+            return Ok(vec![names[0].clone(); n]);
+        }
+        if unique == n {
+            return Ok(names);
+        }
+        let size = match self.ar.bytes(1)?[0] {
+            0 => 1,
+            1 => 2,
+            _ => 4,
+        };
+        let raw = self.ar.bytes(n * size)?;
+        Ok(raw
+            .chunks_exact(size)
+            .map(|c| {
+                let mut b = [0u8; 4];
+                b[..size].copy_from_slice(c);
+                names.get(u32::from_le_bytes(b) as usize).cloned().unwrap_or_else(|| "None".into())
+            })
+            .collect())
     }
 
     /// A plain TArray of the type, as a chunk of a variable-count attribute holds.
@@ -689,6 +726,7 @@ fn geometry_of(pkg: &Package, raw: &[u8]) -> Result<Geometry, String> {
     let mut p = Parser {
         ar: Reader::new(raw, &[]),
         bulk_transforms: s.custom_version(FORTNITE_MAIN_VERSION) < MESH_DESCRIPTION_FOR_SKELETAL_MESH,
+        name_table: s.custom_version(FORTNITE_MAIN_VERSION) >= DYNAMIC_MESH_ATTRIBUTES_TRIANGLE_LABELS,
         legacy: None,
     };
     let release = s.custom_version(RELEASE_VERSION);

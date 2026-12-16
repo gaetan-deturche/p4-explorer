@@ -224,6 +224,10 @@
   }
 
   const both = $derived(!!header?.left?.triangles && !!header?.right?.triangles);
+  /** Both revisions have the mesh, even if one could not be read: then it keeps
+   *  its pane, which says why. */
+  const paired = $derived(!!header?.left && !!header?.right);
+  const sideBySide = $derived(paired && (mode === "side" || !both));
 
   /** Frame both sides' bounds from the front, a little from above. */
   function fit() {
@@ -273,7 +277,7 @@
       renderer!.setScissor(x, 0, width, h);
       renderer!.render(scene, camera);
     };
-    if (mode === "side" && both) {
+    if (sideBySide) {
       const half = Math.floor(w * split);
       show([true, false], [wire, false]);
       pass(0, half);
@@ -414,7 +418,15 @@
     <canvas bind:this={canvas}></canvas>
     {#if glError}<div class="note err">{glError}</div>{/if}
     {#if header}
-      {#if mode === "side" && both}
+      {#if sideBySide}
+        {#each [[header.left, 0, split], [header.right, split, 1 - split]] as [s, at, width], i (i)}
+          {@const side = s as SideHeader}
+          {#if !side.triangles}
+            <div class="perr" style:left="{(at as number) * 100}%" style:width="{(width as number) * 100}%">
+              {side.error || "This revision has no geometry for this LOD."}
+            </div>
+          {/if}
+        {/each}
         <div class="title" style="left:0">{leftLabel} <span class="dim">{counts(header.left)}</span></div>
         <div class="title" style:left="{split * 100}%">{rightLabel} <span class="dim">{counts(header.right)}</span></div>
         <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -543,6 +555,21 @@
   }
   .divider:hover {
     background: #5a96e6;
+  }
+  .perr {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 24px;
+    box-sizing: border-box;
+    text-align: center;
+    font-size: 12px;
+    color: var(--warn, #e5a34b);
+    pointer-events: none;
+    overflow-wrap: anywhere;
   }
   .note {
     position: absolute;

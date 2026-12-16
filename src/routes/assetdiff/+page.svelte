@@ -49,7 +49,35 @@
     splitSaved = window.setTimeout(() => cacheSet("nav", "assetdiff-split", String(v)), 300);
   });
   let garea = $state<HTMLDivElement | null>(null);
-  let headEl = $state<HTMLDivElement | null>(null);
+
+  /** The left value column's share of the two in the property table: its own
+   *  ratio, since the table's columns never line up with the panes above. */
+  let colSplit = $state(0.5);
+  let colSaved = 0;
+  $effect(() => {
+    const v = colSplit;
+    window.clearTimeout(colSaved);
+    colSaved = window.setTimeout(() => cacheSet("nav", "assetdiff-colsplit", String(v)), 300);
+  });
+  let tblEl = $state<HTMLDivElement | null>(null);
+  let tblW = $state(0);
+  /** The rows' width (the table less its scroll bar), which the header matches. */
+  let rowsW = $state(0);
+  /** Where the property column ends and the two value columns start (minmax(220px, 34%)). */
+  const keyW = $derived(Math.max(220, rowsW * 0.34));
+  const colX = $derived(keyW + colSplit * (rowsW - keyW));
+
+  function colSplitDown(e: PointerEvent) {
+    if (!tblEl) return;
+    const el = tblEl;
+    const box = {
+      getBoundingClientRect: () => {
+        const r = el.getBoundingClientRect();
+        return new DOMRect(r.left + keyW, r.top, rowsW - keyW, r.height);
+      },
+    } as HTMLElement;
+    dragSplit(e, box, (v) => (colSplit = v));
+  }
 
   const RH = 22; // row height
   /** An added or removed branch this small opens by itself. */
@@ -264,6 +292,8 @@
     if (h > 0) graphH = Math.min(h, window.innerHeight - 160);
     const sp = Number(await cacheGet("nav", "assetdiff-split"));
     if (sp > 0 && sp < 1) split = sp;
+    const cs = Number(await cacheGet("nav", "assetdiff-colsplit"));
+    if (cs > 0 && cs < 1) colSplit = cs;
     void loadRevisions();
     try {
       await load();
@@ -816,7 +846,8 @@
         </select>
       {:else}{label}{/if}
     {/snippet}
-    <div class="head" class:single={only} bind:this={headEl} style="--l:{split}fr;--r:{1 - split}fr">
+    <div class="tbl" bind:this={tblEl} bind:clientWidth={tblW} style="--l:{colSplit}fr;--r:{1 - colSplit}fr">
+    <div class="head" class:single={only} style="padding-right:{Math.max(0, tblW - rowsW)}px">
       <span>Property</span>
       {#if only !== "right"}
         <span class="side">
@@ -825,25 +856,6 @@
       {/if}
       {#if only !== "left"}
         <span class="side">
-          {#if !only}
-            <!-- svelte-ignore a11y_no_static_element_interactions -->
-            <i
-              class="colsplit"
-              onpointerdown={(e) => {
-                const l = headEl?.children[1] as HTMLElement | undefined;
-                const r = headEl?.children[2] as HTMLElement | undefined;
-                if (!l || !r) return;
-                // The ratio is of the two value columns only.
-                const box = { getBoundingClientRect: () => {
-                  const a = l.getBoundingClientRect();
-                  const b = r.getBoundingClientRect();
-                  return new DOMRect(a.left, a.top, b.right - a.left, a.height);
-                } } as HTMLElement;
-                dragSplit(e, box, (v) => (split = v));
-              }}
-              title="Drag to resize"
-            ></i>
-          {/if}
           {#if data?.rightThumb}<img src={data.rightThumb} alt="" />{/if}{@render picker("right", rightKey, rightLabel)}
         </span>
       {/if}
@@ -852,8 +864,8 @@
       class="scroll"
       bind:this={scrollEl}
       bind:clientHeight={viewH}
+      bind:clientWidth={rowsW}
       onscroll={() => (scrollTop = scrollEl?.scrollTop ?? 0)}
-      style="--l:{split}fr;--r:{1 - split}fr"
     >
       {#if !visible.length}
         <div class="pad dim">
@@ -888,6 +900,11 @@
           </div>
         {/each}
       </div>
+    </div>
+    {#if !only && rowsW > 0}
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <i class="colsplit" style:left="{colX}px" onpointerdown={colSplitDown} title="Drag to resize"></i>
+    {/if}
     </div>
   {/if}
 </div>
@@ -994,17 +1011,21 @@
     white-space: nowrap;
     text-overflow: ellipsis;
   }
-  .head .side {
+  .tbl {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
     position: relative;
   }
   .colsplit {
     position: absolute;
-    left: -3px;
     top: 0;
     bottom: 0;
     width: 6px;
+    margin-left: -3px;
     cursor: col-resize;
-    z-index: 1;
+    z-index: 2;
   }
   .colsplit:hover {
     background: #5a96e6;
