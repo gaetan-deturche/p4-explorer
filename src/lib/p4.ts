@@ -1010,6 +1010,9 @@ export const p4 = {
     g<DiffPair>("diff_pair_local_shelf", { conn, depotFile, change }),
   /** Any two file revisions by spec, e.g. across the paths of a revision graph. */
   diffPairSpecs: (conn: P4Conn, left: string, right: string) => g<DiffPair>("diff_pair_specs", { conn, left, right }),
+  /** Two texts written to temp files, ready for the text diff window. */
+  textDiffPair: (left: string, right: string, name: string, leftLabel: string, rightLabel: string, title: string) =>
+    invoke<DiffPair>("text_diff_pair", { left, right, name, leftLabel, rightLabel, title }),
   /** One revision printed to a temp file; its path. */
   printRevision: (conn: P4Conn, spec: string) => g<string>("print_revision", { conn, spec }),
   openDiffSpecs: (conn: P4Conn, left: string, right: string) => g<void>("open_diff_specs", { conn, left, right }),

@@ -63,6 +63,41 @@ pub(crate) fn print_side(conn: &P4Conn, spec: &str, file_tag: &str) -> Result<St
     Ok(tmp_s)
 }
 
+/// Two texts that are not files of their own (a Custom node's HLSL out of an
+/// asset), written to temp files the diff window can read. `name` gives the
+/// files their extension, so the window colours them.
+#[tauri::command]
+pub fn text_diff_pair(
+    left: String,
+    right: String,
+    name: String,
+    left_label: String,
+    right_label: String,
+    title: String,
+) -> Result<DiffPair, String> {
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let write = |text: &str, label: &str, side: &str| -> Result<String, String> {
+        // Short: a revision label can be a whole changelist description.
+        let label: String = label.chars().take(24).collect();
+        let tag = side_tag(&name, &label);
+        let path = std::env::temp_dir().join(format!("p4gui_text_{uniq}_{side}_{tag}"));
+        std::fs::write(&path, text).map_err(|e| e.to_string())?;
+        path.to_str().map(str::to_string).ok_or_else(|| "bad temp path".to_string())
+    };
+    Ok(DiffPair {
+        left: write(&left, &left_label, "a")?,
+        right: write(&right, &right_label, "b")?,
+        left_label,
+        right_label,
+        title,
+        right_editable: false,
+        unresolved_note: String::new(),
+    })
+}
+
 /// The temp-file name for one side of a diff: the file's own name with the
 /// revision label tagged in, sanitized for the filesystem.
 ///
@@ -111,6 +146,28 @@ mod tag_tests {
         assert_eq!(side_tag("Makefile", "7"), "Makefile#7");
         // Characters a file name cannot hold are replaced, `#` and `.` are not.
         assert_eq!(side_tag("a b:c.cpp", "1"), "a_b_c#1.cpp");
+    }
+
+    /// A value pulled out of an asset diffs like a file: both sides on disk,
+    /// whole, under the name's extension so the window colours them.
+    #[test]
+    fn two_texts_become_a_pair_of_files() {
+        let code = "float a = 1;\nreturn a;\n";
+        let pair = text_diff_pair(
+            "".into(),
+            code.into(),
+            "MaterialExpressionCustom_0.hlsl".into(),
+            "#1 · 231081 · somebody · a long changelist description".into(),
+            "local".into(),
+            "Code".into(),
+        )
+        .unwrap();
+        assert!(pair.left.ends_with(".hlsl") && pair.right.ends_with(".hlsl"));
+        assert_ne!(pair.left, pair.right);
+        assert_eq!(std::fs::read_to_string(&pair.left).unwrap(), "");
+        assert_eq!(std::fs::read_to_string(&pair.right).unwrap(), code);
+        let _ = std::fs::remove_file(&pair.left);
+        let _ = std::fs::remove_file(&pair.right);
     }
 
     #[test]

@@ -10,6 +10,7 @@
     ROW,
     CODE_ROW,
     codeLines,
+    codeFoldable,
     type GNode,
     type GSide,
     type Geom,
@@ -25,10 +26,25 @@
     onselect: (id: string) => void;
     /** Share of the width next to the other side's pane. */
     grow?: number;
+    /** Nodes whose code is drawn whole, shared with the other side's pane. */
+    unfolded?: Set<string>;
+    onunfold?: (id: string) => void;
   }
-  let { side, title, view = $bindable(), selected, dim, onselect, grow = 1 }: Props = $props();
+  let {
+    side,
+    title,
+    view = $bindable(),
+    selected,
+    dim,
+    onselect,
+    grow = 1,
+    unfolded = new Set(),
+    onunfold,
+  }: Props = $props();
 
-  const geoms = $derived(new Map((side?.nodes ?? []).map((n) => [n.id, geom(n)] as [string, Geom])));
+  const geoms = $derived(
+    new Map((side?.nodes ?? []).map((n) => [n.id, geom(n, unfolded.has(n.id))] as [string, Geom])),
+  );
   const comments = $derived((side?.nodes ?? []).filter((n) => n.shape === "comment"));
   const nodes = $derived((side?.nodes ?? []).filter((n) => n.shape !== "comment"));
 
@@ -174,13 +190,27 @@
                 <circle cx={g.x + g.w} cy={y} r="4" fill={kindColor(p.kind)} />
                 <text x={g.x + g.w - 10} y={y + 4} class="pin" text-anchor="end">{pinLabel(p.name, p.kind)}</text>
               {/each}
-              {@const code = codeLines(n)}
+              {@const code = codeLines(n, unfolded.has(n.id))}
               {#if code.length}
                 {@const top = g.y + HEADER + Math.max(n.inputs.length, n.outputs.length, 1) * ROW + 4}
-                <rect x={g.x + 6} y={top} width={g.w - 12} height={code.length * CODE_ROW + 6} rx="3" class="codebox" />
-                <text class="code">
-                  {#each code as line, i (i)}<tspan x={g.x + 10} y={top + 13 + i * CODE_ROW}>{line}</tspan>{/each}
-                </text>
+                {@const foldable = codeFoldable(n)}
+                <!-- svelte-ignore a11y_click_events_have_key_events -->
+                <!-- svelte-ignore a11y_no_static_element_interactions -->
+                <g
+                  class:foldable
+                  onclick={(e) => {
+                    if (!foldable) return;
+                    e.stopPropagation();
+                    onselect(n.id);
+                    onunfold?.(n.id);
+                  }}
+                >
+                  {#if foldable}<title>{unfolded.has(n.id) ? "Click to fold the code" : "Click to show all of the code"}</title>{/if}
+                  <rect x={g.x + 6} y={top} width={g.w - 12} height={code.length * CODE_ROW + 6} rx="3" class="codebox" />
+                  <text class="code">
+                    {#each code as line, i (i)}<tspan x={g.x + 10} y={top + 13 + i * CODE_ROW}>{line}</tspan>{/each}
+                  </text>
+                </g>
               {/if}
             {/if}
           </g>
@@ -259,6 +289,9 @@
   }
   .codebox {
     fill: #17181b;
+  }
+  .foldable {
+    cursor: pointer;
   }
   .code {
     font: 10px var(--mono, monospace);

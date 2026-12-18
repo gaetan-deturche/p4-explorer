@@ -57,12 +57,24 @@ const CODE_CHAR = 6.05; // 10px monospace
 const CODE_LINES = 24;
 const CODE_COLUMNS = 100;
 
-/** The lines of a node's code as drawn: tabs expanded, long lines and long code cut. */
-export function codeLines(n: GNode): string[] {
+function rawLines(n: GNode): string[] {
   if (!n.code) return [];
-  const lines = n.code.replace(/\r/g, "").replace(/\t/g, "    ").replace(/\n+$/, "").split("\n");
+  return n.code.replace(/\r/g, "").replace(/\t/g, "    ").replace(/\n+$/, "").split("\n");
+}
+
+/** Whether the drawn code is cut, so a click on it can show all of it. */
+export function codeFoldable(n: GNode): boolean {
+  const lines = rawLines(n);
+  return lines.length > CODE_LINES || lines.some((l) => l.length > CODE_COLUMNS);
+}
+
+/** The lines of a node's code as drawn: tabs expanded, long lines and long code
+ *  cut unless `full`. */
+export function codeLines(n: GNode, full = false): string[] {
+  const lines = rawLines(n);
+  if (full) return lines;
   const cut = lines.slice(0, CODE_LINES).map((l) => (l.length > CODE_COLUMNS ? l.slice(0, CODE_COLUMNS - 1) + "…" : l));
-  if (lines.length > CODE_LINES) cut.push(`… ${lines.length - CODE_LINES} more lines`);
+  if (lines.length > CODE_LINES) cut.push(`… ${lines.length - CODE_LINES} more lines, click to show them`);
   return cut;
 }
 
@@ -75,8 +87,8 @@ export interface Geom {
   outs: Map<string, [number, number]>;
 }
 
-/** A node's box and its pins' anchor points. */
-export function geom(n: GNode): Geom {
+/** A node's box and its pins' anchor points; `full` when its code is unfolded. */
+export function geom(n: GNode, full = false): Geom {
   if (n.shape === "comment") {
     return { x: n.x, y: n.y, w: n.w ?? 400, h: n.h ?? 100, ins: new Map(), outs: new Map() };
   }
@@ -88,7 +100,7 @@ export function geom(n: GNode): Geom {
   const label = (p: GPin) => (p.kind === "exec" && /^(execute|then)$/i.test(p.name) ? "" : p.name);
   const inW = Math.max(0, ...n.inputs.map((p) => (label(p).length + (p.value ? p.value.length + 2 : 0)) * CHAR));
   const outW = Math.max(0, ...n.outputs.map((p) => label(p).length * CHAR));
-  const code = codeLines(n);
+  const code = codeLines(n, full);
   const codeW = Math.max(0, ...code.map((l) => l.length * CODE_CHAR + 20));
   const w = Math.max(110, n.label.length * 7.2 + 24, inW + outW + 48, codeW);
   const rows = Math.max(n.inputs.length, n.outputs.length, 1);

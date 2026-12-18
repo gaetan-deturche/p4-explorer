@@ -212,6 +212,7 @@ pub fn run() {
             commands::open_diff_specs,
             commands::read_text_file,
             commands::open_diff_window,
+            commands::text_diff_pair,
             commands::diff_job,
             commands::write_local_file,
             commands::open_unreal_diff,

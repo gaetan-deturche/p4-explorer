@@ -11,9 +11,18 @@
   //! graph) are drawn: both revisions side by side, sharing one pan and zoom.
   //! Clicking a node shows its entry in the tree.
   import { onDestroy, onMount, tick, untrack } from "svelte";
+  import { SvelteSet } from "svelte/reactivity";
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
-  import { p4, assetDiffJob, setClipboard, type AssetDiff, type P4Conn, type P4Record } from "$lib/p4";
+  import {
+    p4,
+    assetDiffJob,
+    openDiffWindow,
+    setClipboard,
+    type AssetDiff,
+    type P4Conn,
+    type P4Record,
+  } from "$lib/p4";
   import { dragSplit } from "$lib/split";
   import { cacheGet, cacheSet } from "$lib/store.svelte";
   import { bounds, geom, type GNode } from "$lib/assetgraph";
@@ -25,6 +34,7 @@
 
   const params = new URLSearchParams(window.location.search);
   const job = params.get("job") ?? "";
+  const MULTILINE_TIP = "Double-click to compare the whole value in the text diff";
   /** The two sides as the window was opened with them. */
   const opened = {
     left: { path: params.get("left") ?? "", label: params.get("ll") ?? "left" },
@@ -592,6 +602,37 @@
     cacheSet("nav", "assetdiff-changes", v ? "1" : "0");
   }
 
+  /** Custom nodes whose code the graph draws whole, on both sides. */
+  const unfolded = new SvelteSet<string>();
+  function toggleUnfold(id: string) {
+    if (unfolded.has(id)) unfolded.delete(id);
+    else unfolded.add(id);
+  }
+
+  /** A value over several lines (a Custom node's HLSL): the table shows one line
+   *  of it, so it is compared whole in the text diff. */
+  function multiline(i: number): boolean {
+    const r = rows[i];
+    return !r.kids && [r.left, r.right].some((v) => v?.includes("\n"));
+  }
+  async function openValueDiff(i: number) {
+    const r = rows[i];
+    const owner = shape.parent[i] >= 0 ? rows[shape.parent[i]].key : r.key;
+    try {
+      const pair = await p4.textDiffPair(
+        r.left ?? "",
+        r.right ?? "",
+        `${owner}.${r.key === "Code" ? "hlsl" : "txt"}`,
+        leftLabel,
+        rightLabel,
+        pathOf(i),
+      );
+      await openDiffWindow(pair);
+    } catch (e) {
+      setNotice(String(e), 5000);
+    }
+  }
+
   /** "Objects › BP_C › Properties › Speed" for the clipboard. */
   function pathOf(i: number): string {
     const parts: string[] = [];
@@ -786,6 +827,8 @@
                 dim={dimSame}
                 onselect={(id) => void selectNode(id)}
                 grow={graphOnly ? 1 : split}
+                {unfolded}
+                onunfold={toggleUnfold}
               />
             {/if}
             {#if !graphOnly}
@@ -801,6 +844,8 @@
                 selected={selectedNode}
                 dim={dimSame}
                 onselect={(id) => void selectNode(id)}
+                {unfolded}
+                onunfold={toggleUnfold}
               />
             {/if}
           </div>
@@ -889,7 +934,7 @@
             class:diffval={r.status === "changed" && r.left !== r.right && !isSize(r.left)}
             style="top:{(first + k) * RH}px"
             onclick={() => (selected = i)}
-            ondblclick={() => r.kids && toggle(i)}
+            ondblclick={() => (r.kids ? toggle(i) : multiline(i) && openValueDiff(i))}
           >
             <span class="key" style="padding-left:{6 + r.depth * 16}px" title={pathOf(i)}>
               {#if r.kids}
@@ -897,10 +942,14 @@
               {:else}<span class="tw"></span>{/if}<span class="mk">{MARK[r.status]}</span>{r.key}
             </span>
             {#if only !== "right"}
-              <span class="val l" class:muted={isSize(r.left)} title={r.left ?? ""}>{r.left ?? ""}</span>
+              <span class="val l" class:muted={isSize(r.left)} title={multiline(i) ? MULTILINE_TIP : (r.left ?? "")}
+                >{r.left ?? ""}</span
+              >
             {/if}
             {#if only !== "left"}
-              <span class="val r" class:muted={isSize(r.right)} title={r.right ?? ""}>{r.right ?? ""}</span>
+              <span class="val r" class:muted={isSize(r.right)} title={multiline(i) ? MULTILINE_TIP : (r.right ?? "")}
+                >{r.right ?? ""}</span
+              >
             {/if}
           </div>
         {/each}
