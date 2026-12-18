@@ -118,11 +118,23 @@ fn asset_registry(pkg: &Package) -> Val {
             .iter()
             .map(|a| {
                 let mut m = vec![("Class".to_string(), Val::str(&a.class))];
-                m.extend(a.tags.iter().map(|(k, v)| (k.clone(), Val::str(v))));
+                m.extend(a.tags.iter().map(|(k, v)| (k.clone(), tag_value(pkg, k, v))));
                 (a.object_path.clone(), Val::Map(m))
             })
             .collect(),
     )
+}
+
+/// A tag's value; Find-in-Blueprints search data decoded into the tree it
+/// stands for (left as it is when it does not decode).
+fn tag_value(pkg: &Package, key: &str, value: &str) -> Val {
+    let versioned = match key {
+        "FiBData" => true,
+        "UnversionedFiBData" => false,
+        _ => return Val::str(value),
+    };
+    let version = pkg.summary.custom_version(super::mesh::FORTNITE_MAIN_VERSION);
+    super::fib::decode(value, versioned, version).unwrap_or_else(|_| Val::str(value))
 }
 
 /// Order-free lists, sorted so that only membership changes show.

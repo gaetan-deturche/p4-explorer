@@ -827,6 +827,11 @@
       </div>
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div class="split" onpointerdown={splitDown} title="Drag to resize"></div>
+    {:else if data?.dataOnly}
+      <div class="dataonly">
+        Data-only Blueprint: it saves no graphs, only its parent class and the defaults it overrides (under
+        <b>Class defaults</b>).
+      </div>
     {/if}
     {#snippet picker(side: "left" | "right", key: string, label: string)}
       {#if sequence.length}
@@ -1145,6 +1150,13 @@
     display: flex;
     flex-direction: column;
     min-height: 0;
+  }
+  .dataonly {
+    flex: none;
+    padding: 8px 10px;
+    font-size: 12px;
+    opacity: 0.8;
+    border-bottom: 1px solid var(--border);
   }
   .split {
     flex: none;

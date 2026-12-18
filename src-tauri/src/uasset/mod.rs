@@ -9,6 +9,7 @@ pub mod archive;
 pub mod canvas;
 pub mod diff;
 pub mod doc;
+pub mod fib;
 pub mod graph;
 pub mod graphs;
 pub mod mesh;

@@ -631,6 +631,8 @@ export interface AssetDiff {
   graphs: import("$lib/assetgraph").GraphPair[];
   /** Each animation's tracks on a time line, both revisions. */
   animations: AnimPair[];
+  /** A data-only Blueprint on either side: it saves no graphs, only defaults. */
+  dataOnly: boolean;
 }
 
 export type RowStatus = AssetRow["status"];

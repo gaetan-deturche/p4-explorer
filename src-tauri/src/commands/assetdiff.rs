@@ -32,6 +32,8 @@ pub struct AssetDiff {
     graphs: Vec<GraphPair>,
     /// Each animation's tracks on a time line, both revisions.
     animations: Vec<AnimPair>,
+    /// A data-only Blueprint on either side: it saves no graphs, only defaults.
+    data_only: bool,
 }
 
 struct Side {
@@ -41,12 +43,21 @@ struct Side {
     class: String,
     graphs: Vec<(String, canvas::Side)>,
     anims: Vec<Anim>,
+    data_only: bool,
 }
 
 /// An absent side (an add, a delete) is an empty document, not an error.
 fn read_side(path: &str, roots: &[std::path::PathBuf]) -> Side {
     let empty =
-        |error: String| Side { doc: Val::Map(Vec::new()), error, thumb: None, class: String::new(), graphs: Vec::new(), anims: Vec::new() };
+        |error: String| Side {
+        doc: Val::Map(Vec::new()),
+        error,
+        thumb: None,
+        class: String::new(),
+        graphs: Vec::new(),
+        anims: Vec::new(),
+        data_only: false,
+    };
     if path.is_empty() || std::fs::metadata(path).map(|m| m.len() == 0).unwrap_or(true) {
         return empty(String::new());
     }
@@ -58,6 +69,7 @@ fn read_side(path: &str, roots: &[std::path::PathBuf]) -> Side {
             class: main_class(&pkg),
             graphs: canvas::sides(&pkg, &read_graph(&pkg)),
             anims: moviescene::read(&pkg),
+            data_only: pkg.asset_data.iter().any(|a| a.tags.iter().any(|(k, v)| k == "IsDataOnly" && v == "True")),
         },
         Err(e) => empty(e),
     }
@@ -145,6 +157,7 @@ pub async fn asset_diff(left: String, right: String, job: Option<String>) -> Res
             class: if r.class.is_empty() { l.class } else { r.class },
             graphs,
             animations,
+            data_only: l.data_only || r.data_only,
         }
     })
     .await
