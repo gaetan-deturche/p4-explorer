@@ -528,6 +528,136 @@ function slideRuns(a: string[], b: string[], ops: Op[], opts?: DiffOptions): Op[
   return out.filter((o) => o.count > 0);
 }
 
+// --- lines that carry no content ------------------------------------------
+//
+// A brace, a blank line or a lone `);` matches its twin anywhere, so between two
+// changes it is a coincidence, not an anchor: in HLSLMaterialTranslator.cpp a
+// function commented out in place, with new functions added after it, had its
+// `{` and `}` matched to the new functions' braces 25 lines further down, and
+// every line around them paired with whatever sat next to it.
+
+/** No letter or digit: a brace, punctuation, a blank line. */
+function trivial(line: string): boolean {
+  return !/[A-Za-z0-9_]/.test(line);
+}
+
+/** Fold a run of trivial same-lines into the changes around it when it is no
+ *  longer than either of them (diff-match-patch's semantic cleanup rule, for
+ *  lines that say nothing). The hunk's alignment then decides whether the run
+ *  really corresponds, and identical pairs come back as unchanged rows. */
+function dissolveTrivial(a: string[], ops: Op[]): Op[] {
+  let out = ops.map((o) => ({ ...o }));
+  for (let changed = true; changed; ) {
+    changed = false;
+    const size = (from: number, step: number) => {
+      let d = 0;
+      let n = 0;
+      for (let k = from; k >= 0 && k < out.length && out[k].type !== "same"; k += step) {
+        if (out[k].type === "del") d += out[k].count;
+        else n += out[k].count;
+      }
+      return Math.max(d, n);
+    };
+    let ia = 0;
+    for (let i = 0; i < out.length; i++) {
+      const op = out[i];
+      if (op.type === "same" && i > 0 && i + 1 < out.length && out[i - 1].type !== "same" && out[i + 1].type !== "same") {
+        const len = op.count;
+        let flat = true;
+        for (let k = 0; k < len && flat; k++) flat = trivial(a[ia + k]);
+        if (flat && len <= size(i - 1, -1) && len <= size(i + 1, 1)) {
+          out.splice(i, 1, { type: "del", count: len }, { type: "add", count: len });
+          changed = true;
+          break;
+        }
+      }
+      if (op.type !== "add") ia += op.count;
+    }
+  }
+  // Adjacent ops of one type merge, as everywhere else.
+  const merged: Op[] = [];
+  for (const op of out) {
+    const last = merged[merged.length - 1];
+    if (last && last.type === op.type) last.count += op.count;
+    else merged.push(op);
+  }
+  return merged;
+}
+
+const SPACE = 32;
+const TAB = 9;
+
+/** Non-whitespace characters: what a line actually says. */
+function weight(s: string): number {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c !== SPACE && c !== TAB) n++;
+  }
+  return n;
+}
+
+/** How strongly two lines correspond, in shared characters (whitespace not
+ *  counted): identical lines all of theirs, others their common head and tail,
+ *  so commenting a line out or renaming a word keeps most of it. A match of a
+ *  couple of characters (a `;`, a `}`) is noise and scores nothing. Absolute,
+ *  not a ratio: one long line kept beats any number of braces. `wx` and `wy`
+ *  are the lines' weights. */
+function affinity(x: string, y: string, wx: number, wy: number): number {
+  if (x === y) return wx + 0.5;
+  const lim = Math.min(x.length, y.length);
+  let shared = 0;
+  let head = 0;
+  for (; head < lim; head++) {
+    const c = x.charCodeAt(head);
+    if (c !== y.charCodeAt(head)) break;
+    if (c !== SPACE && c !== TAB) shared++;
+  }
+  for (let tail = 0; tail < lim - head; tail++) {
+    const c = x.charCodeAt(x.length - 1 - tail);
+    if (c !== y.charCodeAt(y.length - 1 - tail)) break;
+    if (c !== SPACE && c !== TAB) shared++;
+  }
+  return shared >= Math.max(3, 0.3 * Math.min(wx, wy)) ? shared : 0;
+}
+
+/** Above this many line pairs a hunk is paired by offset instead of aligned. */
+const ALIGN_CELLS = 250_000;
+
+/** The pairs (index into the deleted run, index into the added run) that
+ *  maximise total affinity without crossing: a small edit-distance alignment
+ *  over the hunk, so several kept lines can each find their counterpart however
+ *  many new lines sit between them. */
+function alignHunk(dl: string[], al: string[]): [number, number][] {
+  const n = dl.length;
+  const m = al.length;
+  const w = m + 1;
+  const wd = dl.map(weight);
+  const wa = al.map(weight);
+  const best = new Float64Array((n + 1) * w);
+  for (let i = 1; i <= n; i++) {
+    for (let j = 1; j <= m; j++) {
+      const up = best[(i - 1) * w + j];
+      const left = best[i * w + j - 1];
+      const s = affinity(dl[i - 1], al[j - 1], wd[i - 1], wa[j - 1]);
+      const diag = s > 0 ? best[(i - 1) * w + j - 1] + s : -1;
+      best[i * w + j] = Math.max(up, left, diag);
+    }
+  }
+  const pairs: [number, number][] = [];
+  for (let i = n, j = m; i > 0 && j > 0; ) {
+    const here = best[i * w + j];
+    if (here === best[(i - 1) * w + j]) i--;
+    else if (here === best[i * w + j - 1]) j--;
+    else {
+      pairs.push([i - 1, j - 1]);
+      i--;
+      j--;
+    }
+  }
+  return pairs.reverse();
+}
+
 /** Aligned side-by-side rows for two file contents.
  *
  *  Matching is always EXACT, whatever the options say. "Ignore whitespace" is
@@ -562,7 +692,7 @@ export function diffLines(leftText: string, rightText: string, opts?: DiffOption
   if (pre > 0) raw.push({ type: "same", count: pre });
   raw.push(...histogram(ia, ib));
   if (a.length - sufA > 0) raw.push({ type: "same", count: a.length - sufA });
-  const ops = slideRuns(a, b, raw);
+  const ops = dissolveTrivial(a, slideRuns(a, b, raw));
 
   // Expand ops into rows, pairing each del-run with the add-run that follows it
   // ("mod" rows). WHICH lines pair is chosen by resemblance rather than by
@@ -597,64 +727,79 @@ export function diffLines(leftText: string, rightText: string, opts?: DiffOption
       else adds += ops[i].count;
       i++;
     }
-    const paired = Math.min(dels, adds);
-    // Where the paired rows start within the longer run. Ties keep position 0,
-    // so a hunk whose lines resemble nothing stays exactly as it was.
-    let offset = 0;
-    const spread = Math.max(dels, adds) - paired;
-    if (paired > 0 && spread > 0 && spread <= PAIR_SCAN) {
-      const delSide = dels > adds;
-      const score = (at: number) => {
-        let s = 0;
-        for (let k = 0; k < paired; k++) {
-          s += delSide
-            ? resemblance(a[la + at + k], b[lb + k])
-            : resemblance(a[la + k], b[lb + at + k]);
-        }
-        return s;
-      };
-      const base = score(0);
-      let best = base + PAIR_MARGIN;
-      for (let at = 1; at <= spread; at++) {
-        const s = score(at);
-        if (s > best) {
-          best = s;
-          offset = at;
+    const mod = (lt: string, rt: string): DiffRow => {
+      const l = { no: la + 1, text: lt };
+      const r = { no: lb + 1, text: rt };
+      if (lt === rt) return { type: "same", l, r };
+      const { la: lh, lb: rh } = charRange(lt, rt);
+      return { type: "mod", l, r, lh, rh };
+    };
+    // The next `dels` deleted and `adds` added lines, paired as one block at the
+    // offset where they resemble each other most.
+    const byOffset = (dels: number, adds: number) => {
+      const paired = Math.min(dels, adds);
+      // Where the paired rows start within the longer run. Ties keep position 0,
+      // so a hunk whose lines resemble nothing stays exactly as it was.
+      let offset = 0;
+      const spread = Math.max(dels, adds) - paired;
+      if (paired > 0 && spread > 0 && spread <= PAIR_SCAN) {
+        const delSide = dels > adds;
+        const score = (at: number) => {
+          let s = 0;
+          for (let k = 0; k < paired; k++) {
+            s += delSide
+              ? resemblance(a[la + at + k], b[lb + k])
+              : resemblance(a[la + k], b[lb + at + k]);
+          }
+          return s;
+        };
+        const base = score(0);
+        let best = base + PAIR_MARGIN;
+        for (let at = 1; at <= spread; at++) {
+          const s = score(at);
+          if (s > best) {
+            best = s;
+            offset = at;
+          }
         }
       }
-    }
-    // Whatever the offset skipped comes first, as plain rows: those lines are
-    // new (or gone), not a rewrite of anything.
-    for (let k = 0; k < (dels > adds ? offset : 0); k++) {
-      rows.push({ type: "del", l: { no: la + 1, text: a[la] } });
-      la++;
-    }
-    for (let k = 0; k < (adds > dels ? offset : 0); k++) {
-      rows.push({ type: "add", r: { no: lb + 1, text: b[lb] } });
-      lb++;
-    }
-    for (let k = 0; k < paired; k++) {
-      const lt = a[la];
-      const rt = b[lb];
-      const { la: lh, lb: rh } = charRange(lt, rt);
-      rows.push({
-        type: "mod",
-        l: { no: la + 1, text: lt },
-        r: { no: lb + 1, text: rt },
-        lh,
-        rh,
-      });
-      la++;
-      lb++;
-    }
-    for (let k = paired + (dels > adds ? offset : 0); k < dels; k++) {
-      rows.push({ type: "del", l: { no: la + 1, text: a[la] } });
-      la++;
-    }
-    for (let k = paired + (adds > dels ? offset : 0); k < adds; k++) {
-      rows.push({ type: "add", r: { no: lb + 1, text: b[lb] } });
-      lb++;
-    }
+      // Whatever the offset skipped comes first, as plain rows: those lines are
+      // new (or gone), not a rewrite of anything.
+      for (let k = 0; k < (dels > adds ? offset : 0); k++) {
+        rows.push({ type: "del", l: { no: la + 1, text: a[la] } });
+        la++;
+      }
+      for (let k = 0; k < (adds > dels ? offset : 0); k++) {
+        rows.push({ type: "add", r: { no: lb + 1, text: b[lb] } });
+        lb++;
+      }
+      for (let k = 0; k < paired; k++) {
+        rows.push(mod(a[la], b[lb]));
+        la++;
+        lb++;
+      }
+      for (let k = paired + (dels > adds ? offset : 0); k < dels; k++) {
+        rows.push({ type: "del", l: { no: la + 1, text: a[la] } });
+        la++;
+      }
+      for (let k = paired + (adds > dels ? offset : 0); k < adds; k++) {
+        rows.push({ type: "add", r: { no: lb + 1, text: b[lb] } });
+        lb++;
+      }
+    };
+    if (dels > 0 && adds > 0 && dels * adds <= ALIGN_CELLS) {
+      // Between two aligned pairs, what is left pairs as a hunk with nothing to
+      // align always did.
+      const a0 = la;
+      const b0 = lb;
+      for (const [di, ai] of alignHunk(a.slice(a0, a0 + dels), b.slice(b0, b0 + adds))) {
+        byOffset(a0 + di - la, b0 + ai - lb);
+        rows.push(mod(a[la], b[lb]));
+        la++;
+        lb++;
+      }
+      byOffset(a0 + dels - la, b0 + adds - lb);
+    } else byOffset(dels, adds);
   }
   if (!opts?.ignoreWhitespace) return rows;
   // The option, applied: a pair that differs only in whitespace is not a change.
